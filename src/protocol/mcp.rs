@@ -276,6 +276,14 @@ fn handle_request(
                 .map(|output| {
                     audit_result = Some(output.audit);
                     let mut result = output.response;
+                    // COMPAT: Mirror structured results for clients that only read content.
+                    // Remove when those clients are no longer supported by the MCP contract.
+                    if let Some(text) = result.get("structuredContent").map(Value::to_string) {
+                        result["content"]
+                            .as_array_mut()
+                            .expect("tool responses have a content array")
+                            .push(json!({ "type": "text", "text": text }));
+                    }
                     if *modern {
                         result["resultType"] = json!("complete");
                     }
@@ -1888,7 +1896,11 @@ mod tests {
             .as_str()
             .unwrap()
             .starts_with("https://files.example.test/downloads/"));
-        assert!(result["content"].as_array().unwrap().is_empty());
+        let blocks = result["content"].as_array().unwrap();
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0]["type"], "text");
+        let text: Value = serde_json::from_str(blocks[0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(text, result["structuredContent"]);
     }
 
     #[test]
