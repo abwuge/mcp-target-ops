@@ -401,6 +401,9 @@ scope。
 而非短暂的 MCP Session。重新连接或刷新 OAuth Access Token 后，
 同一授权仍可读取内存中的任务；其他授权无法查询。`server_info.job_ids`
 也仅列出当前授权可访问的任务。服务重启仍会清空内存任务。
+单命令后台任务完成后，结果可随同一对话的下一次普通工具响应返回，字段为
+`completed_jobs`。客户端未传递 `params._meta.threadId` 时，可用任务 ID
+调用 `job` 获取结果。
 
 ```json
 {"target":"local","commands":["git status --short","git log -1"],"mode":"parallel","yield_time_ms":5000}
@@ -571,15 +574,13 @@ Dashboard 返回 404，不会因为关闭 OAuth 密码门禁而开放监控页�
 不要把密码写进 URL、命令历史或公开配置。Dashboard 不接受 MCP 的
 Bearer/OAuth 工具访问令牌；监控认证也不能授权执行 MCP 工具。
 
-**会话识别的真实性边界：**
+在 Dashboard 中点选对话即可筛选该对话的调用记录。工具调用携带
+`params._meta.threadId` 时，服务会在同一个凭证或 OAuth 授权下按对话归组。
+已有记录保留原来的分组。
 
-- `Mcp-Session-Id`：采用客户端实际传回的协议会话标识，并在 `DELETE /mcp`
-  后标记结束；它并不必然与「一个聊天窗口」一一对应。
+- 未携带对话标识的调用按 MCP 会话、凭证或 stdio 进程归组。未认证的 HTTP 调用共用匿名分组。
 - 客户端身份：优先使用 `initialize.clientInfo`，其次为已注册 OAuth 客户端名称，
   最后为 HTTP `User-Agent`（均可能由客户端自行声明）。
-- 没有 Session ID 的 HTTP 请求：按 Bearer Token 的不可逆指纹合并，清楚标为
-  「凭证归组」，不声称能够区分共享同一个凭证的不同对话；匿名请求同样按来源归组。
-- stdio：只能按启动服务的进程实例归组，不存在跨请求会话 ID 时无法恢复聊天会话。
 
 **新版默认保存命令和调用详情。** 新产生的 MCP `tools/call` 会保存实际命令
 （`exec`）、工作目录、目标主机、调用参数、

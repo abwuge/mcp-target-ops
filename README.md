@@ -428,6 +428,9 @@ bearer credential), not the transient MCP session. Reconnecting or refreshing
 an OAuth access token does not lose access to that grant's in-memory jobs.
 Other grants cannot query those jobs, and `server_info.job_ids` lists only
 jobs owned by the caller. A service restart still clears in-memory jobs.
+Completed single-command jobs can appear in `completed_jobs` on the next
+ordinary tool response in the same conversation. Clients that omit
+`params._meta.threadId` can retrieve results by calling `job` with the job ID.
 
 ```json
 {"target":"local","commands":["git status --short","git log -1"],"mode":"parallel","yield_time_ms":5000}
@@ -623,15 +626,14 @@ never put the password in a URL or shell history. The Dashboard never accepts
 MCP Bearer/OAuth access tokens as credentials, and Dashboard authentication
 never grants permission to operate a target.
 
-Session attribution is best effort:
+Select a conversation in the Dashboard to filter its calls. Tool calls that
+carry `params._meta.threadId` are grouped within the same credential or OAuth
+grant. Existing records keep their original groups.
 
-- Echoed `Mcp-Session-Id` yields a protocol-session group; `DELETE /mcp`
-  marks it ended. One MCP session does not necessarily equal one chat thread.
+- Calls without a thread ID are grouped by the MCP session, credential, or
+  stdio process. Unauthenticated HTTP calls share an anonymous group.
 - Client name uses `initialize.clientInfo` if supplied, then registered
   OAuth client metadata, then `User-Agent`; these values can be self-declared.
-- Sessionless HTTP requests share a hashed bearer-token group (or an
-  anonymous group), **not** a reliably distinct conversation.
-- stdio events are grouped by server process, not by conversation.
 
 **Command audit (enabled by default):** every new MCP `tools/call` stores
 the actual shell command(s) for `exec`,

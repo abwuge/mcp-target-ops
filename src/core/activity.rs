@@ -30,6 +30,22 @@ pub struct Caller {
 }
 
 impl Caller {
+    pub fn group_by_thread(&mut self, thread_id: &str) {
+        if thread_id.is_empty()
+            || thread_id.len() > 128
+            || !thread_id.bytes().all(|byte| byte.is_ascii_graphic())
+        {
+            return;
+        }
+        let mut hash = Sha256::new();
+        hash.update(self.job_owner_key.as_bytes());
+        hash.update(b"\0");
+        hash.update(thread_id.as_bytes());
+        self.key = format!("conversation:{:x}", hash.finalize());
+        self.grouping = "conversation".into();
+        self.session_id = Some(thread_id.into());
+    }
+
     pub fn from_key(key: &str, process_id: &str) -> Self {
         let (grouping, transport, session_id, stable_key) =
             if let Some(id) = key.strip_prefix("session:") {
@@ -413,10 +429,6 @@ impl ActivityStore {
             v.map(|s| s.chars().take(128).collect::<String>())
                 .filter(|s| !s.is_empty())
         };
-        if let Some(session) = clean(query.session) {
-            where_parts.push("c.session_key = ?".into());
-            args.push(SqlValue::Text(session));
-        }
         if let Some(client) = clean(query.client) {
             where_parts.push(format!("{CLIENT_SQL} = ?"));
             args.push(SqlValue::Text(client));
@@ -444,7 +456,14 @@ impl ActivityStore {
                 args.push(SqlValue::Text(value.clone()));
             }
         }
-        let where_sql = where_parts.join(" AND ");
+        let sessions_where = where_parts.join(" AND ");
+        let sessions_arg_count = args.len();
+        let where_sql = if let Some(session) = query.session.filter(|s| !s.is_empty()) {
+            args.push(SqlValue::Text(session));
+            format!("{sessions_where} AND c.session_key = ?")
+        } else {
+            sessions_where.clone()
+        };
         let conn = self.conn.lock().unwrap();
 
         let (count, errors, distinct_sessions, distinct_clients, avg_ms): (
@@ -531,10 +550,10 @@ impl ActivityStore {
                 s.client_name,s.client_version,s.oauth_client_name,s.user_agent,
                 s.first_seen_ms,s.last_seen_ms,s.ended_ms,COUNT(*),
                 COALESCE(SUM(c.status='error'),0),MAX(c.started_ms),{CLIENT_SQL}
-             FROM calls c JOIN sessions s ON c.session_key=s.session_key WHERE {where_sql}
+             FROM calls c JOIN sessions s ON c.session_key=s.session_key WHERE {sessions_where}
              GROUP BY s.session_key ORDER BY MAX(c.started_ms) DESC LIMIT 100"
         ))?;
-        for row in stmt.query_map(params_from_iter(args.iter()), |r| {
+        for row in stmt.query_map(params_from_iter(&args[..sessions_arg_count]), |r| {
             Ok(json!({
                 "key": r.get::<_,String>(0)?, "grouping": r.get::<_,String>(1)?,
                 "transport": r.get::<_,String>(2)?, "session_id": r.get::<_,Option<String>>(3)?,
@@ -564,7 +583,7 @@ impl ActivityStore {
             "SELECT c.id,c.started_ms,c.duration_ms,c.kind,c.name,c.status,
                 c.target,c.argument_keys,c.rpc_error_code,s.session_key,s.grouping,
                 s.transport,{CLIENT_SQL},s.client_version,
-                SUBSTR(d.command_text,1,240),d.cwd,(d.call_id IS NOT NULL)
+                SUBSTR(d.command_text,1,240),d.cwd,(d.call_id IS NOT NULL),s.session_id
              FROM calls c JOIN sessions s ON c.session_key=s.session_key
              LEFT JOIN call_details d ON d.call_id=c.id
              WHERE {call_where} ORDER BY c.id DESC LIMIT ?"
@@ -583,7 +602,8 @@ impl ActivityStore {
                 "client": r.get::<_,String>(12)?, "client_version": r.get::<_,Option<String>>(13)?,
                 "command_preview": r.get::<_,Option<String>>(14)?,
                 "cwd": r.get::<_,Option<String>>(15)?,
-                "has_details": r.get::<_,bool>(16)?
+                "has_details": r.get::<_,bool>(16)?,
+                "session_id": r.get::<_,Option<String>>(17)?
             }))
         })? {
             calls.push(row?);

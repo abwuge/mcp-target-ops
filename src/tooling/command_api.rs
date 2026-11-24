@@ -40,7 +40,12 @@ pub struct ExecInput {
     secret_env: BTreeMap<String, SecretRef>,
 }
 
-pub fn execute(state: Arc<AppState>, args: Value, caller: &str) -> Result<Value> {
+pub fn execute(
+    state: Arc<AppState>,
+    args: Value,
+    caller: &str,
+    completion_key: Option<&str>,
+) -> Result<Value> {
     let req: ExecInput = serde_json::from_value(args)?;
     if req.command.is_some() == req.commands.is_some() {
         return Err(Error::Tool(
@@ -68,6 +73,7 @@ pub fn execute(state: Arc<AppState>, args: Value, caller: &str) -> Result<Value>
             &state,
             request,
             caller,
+            completion_key,
             Duration::from_millis(yield_ms),
         )?;
         return match outcome {

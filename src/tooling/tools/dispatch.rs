@@ -28,6 +28,7 @@ pub fn call_tool_with_context(
     name: &str,
     args: Value,
     caller_key: &str,
+    completion_key: Option<&str>,
 ) -> Result<Value> {
     let _ = state.backups.maybe_cleanup();
     if matches!(
@@ -67,7 +68,7 @@ pub fn call_tool_with_context(
             )?;
             Ok(json!({ "server": req.server, "tool": req.tool, "result": result }))
         }
-        "exec" => command_api::execute(Arc::clone(&state), args, caller_key),
+        "exec" => command_api::execute(Arc::clone(&state), args, caller_key, completion_key),
         "job" => command_api::job(Arc::clone(&state), args, caller_key),
         "read" => file_api::read(&state, args),
         "file_backup" => Ok(serde_json::to_value(file_backup::create(

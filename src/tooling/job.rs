@@ -174,6 +174,7 @@ pub struct CompletedJobResult {
 struct JobEntry {
     session: Arc<CommandSession>,
     caller_key: String,
+    completion_key: Option<String>,
     order: u64,
     delivered: bool,
 }
@@ -215,6 +216,7 @@ impl JobRegistry {
         state: &AppState,
         req: ExecStartRequest,
         caller_key: &str,
+        completion_key: Option<&str>,
         threshold: Duration,
     ) -> Result<AdaptiveExecOutput> {
         let (resolved_target, session) =
@@ -239,6 +241,7 @@ impl JobRegistry {
             JobEntry {
                 session,
                 caller_key: caller_key.to_string(),
+                completion_key: completion_key.map(str::to_string),
                 order,
                 delivered: false,
             },
@@ -270,6 +273,7 @@ impl JobRegistry {
             JobEntry {
                 session,
                 caller_key: caller_key.to_string(),
+                completion_key: Some(caller_key.into()),
                 order,
                 delivered: false,
             },
@@ -468,12 +472,17 @@ impl JobRegistry {
             .collect()
     }
 
-    pub fn take_completed_for_caller(&self, caller_key: &str) -> Vec<CompletedJobResult> {
+    pub fn take_completed_for_caller(
+        &self,
+        caller_key: &str,
+        completion_key: &str,
+    ) -> Vec<CompletedJobResult> {
         let mut sessions = self.sessions.lock().unwrap();
         let mut ready = sessions
             .iter()
             .filter(|(_, entry)| {
                 entry.caller_key == caller_key
+                    && entry.completion_key.as_deref() == Some(completion_key)
                     && !entry.delivered
                     && entry.session.status_snapshot().eof
             })
@@ -787,6 +796,7 @@ mod tests {
                     secret_env: BTreeMap::new(),
                 },
                 "caller-a",
+                None,
                 Duration::from_millis(15),
             )
             .unwrap();
@@ -840,6 +850,7 @@ mod tests {
                     secret_env: BTreeMap::new(),
                 },
                 "caller-a",
+                None,
                 Duration::from_millis(10),
             )
             .unwrap();
@@ -897,12 +908,18 @@ mod tests {
         {
             std::thread::sleep(Duration::from_millis(5));
         }
-        assert!(state.jobs.take_completed_for_caller("caller-b").is_empty());
-        let completed = state.jobs.take_completed_for_caller("caller-a");
+        assert!(state
+            .jobs
+            .take_completed_for_caller("caller-b", "caller-a")
+            .is_empty());
+        let completed = state.jobs.take_completed_for_caller("caller-a", "caller-a");
         assert_eq!(completed.len(), 1);
         assert_eq!(completed[0].job_id, started.job_id);
         assert_eq!(completed[0].stdout, "queued");
-        assert!(state.jobs.take_completed_for_caller("caller-a").is_empty());
+        assert!(state
+            .jobs
+            .take_completed_for_caller("caller-a", "caller-a")
+            .is_empty());
     }
 
     #[test]
@@ -951,7 +968,7 @@ mod tests {
             .unwrap();
         assert!(output.eof);
         assert_eq!(output.stdout, "peeked");
-        let completed = state.jobs.take_completed_for_caller("caller-a");
+        let completed = state.jobs.take_completed_for_caller("caller-a", "caller-a");
         assert_eq!(completed.len(), 1);
         assert_eq!(completed[0].job_id, started.job_id);
     }
@@ -988,6 +1005,9 @@ mod tests {
             )
             .unwrap();
         assert_eq!(waited.output.stdout, "claimed");
-        assert!(state.jobs.take_completed_for_caller("caller-a").is_empty());
+        assert!(state
+            .jobs
+            .take_completed_for_caller("caller-a", "caller-a")
+            .is_empty());
     }
 }

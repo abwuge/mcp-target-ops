@@ -9,8 +9,8 @@ const fmtShortTime = new Intl.DateTimeFormat("zh-CN", {
 });
 const nf = new Intl.NumberFormat("zh-CN");
 const app = {
-  hours: 24, client: "", tool: "", status: "", search: "",
-  calls: [], clients: [], nextBefore: null, data: null,
+  hours: 24, session: null, client: "", tool: "", status: "", search: "",
+  calls: [], nextBefore: null, data: null,
   knownClients: new Set(), knownTools: new Set(), loading: false, requestSeq: 0,
   pagesLoaded: 1, reloadQueued: false, detailSeq: 0,
 };
@@ -37,7 +37,6 @@ function renderSummary(data) {
   $("errorDetail").textContent = `${nf.format(s.errors)} 次失败`;
   $("metricLatency").textContent = prettyDuration(s.p95_ms);
   $("avgDetail").textContent = `平均 ${prettyDuration(s.avg_ms)}`;
-  $("sideSessionCount").textContent = nf.format(s.clients);
   $("chartWindow").textContent = $("hours").selectedOptions[0].textContent;
 }
 
@@ -111,61 +110,61 @@ function updateOptionCatalog(data) {
   $("statusFilter").value = app.status;
 }
 
-function filterClient(name) {
-  app.client = app.client === name ? "" : name;
-  $("clientFilter").value = app.client;
-  $("clearSession").hidden = !app.client;
+function filterSession(session) {
+  app.session = app.session?.key === session?.key ? null : session;
   refresh();
 }
 
-function clientButton(client, sidebar) {
+function sessionLabel(session) {
+  const suffix = session.session_id?.slice(-8);
+  if (session.grouping === "conversation") return `对话 ${suffix}`;
+  if (session.grouping === "mcp_session") return `MCP 会话 ${suffix}`;
+  return "无对话标识";
+}
+
+function sessionButton(session, sidebar) {
   const btn = node("button", sidebar ? "sidebar-session" : "session-card");
   btn.type = "button";
-  if (app.client === client.name) btn.classList.add("selected");
-  btn.title = client.name;
+  const selected = app.session?.key === session.key;
+  btn.classList.toggle("selected", selected);
+  btn.setAttribute("aria-pressed", selected);
+  const title = `${sessionLabel(session)} · ${session.client}`;
+  btn.title = session.session_id ? `${title} (${session.session_id})` : title;
+  const count = `${nf.format(session.count)} 次调用`;
   if (sidebar) {
-    btn.append(node("div", "session-title", client.name),
-      node("div", "session-meta", `${nf.format(client.count)} 次调用`));
+    btn.append(node("div", "session-title", title), node("div", "session-meta", count));
   } else {
     const head = node("div", "session-card-head");
-    head.append(node("span", "session-client", client.name));
+    head.append(node("span", "session-client", title));
     const bottom = node("div", "session-card-bottom");
-    bottom.append(node("span", "", `${nf.format(client.count)} 次调用`),
-      node("span", "", fmtShortTime.format(new Date(client.last))));
+    bottom.append(node("span", "", count),
+      node("span", "", fmtShortTime.format(new Date(session.last_call_ms))));
     btn.append(head, bottom);
   }
   btn.addEventListener("click", () => {
-    filterClient(client.name);
+    filterSession(session);
     $("calls").scrollIntoView({behavior: "smooth"});
   });
   return btn;
 }
 
 function renderSessions(data) {
-  const groups = new Map();
-  for (const session of data.sessions) {
-    const name = session.client || "未知客户端";
-    const previous = groups.get(name) || {name, count: 0, last: 0};
-    previous.count += Number(session.count) || 0;
-    previous.last = Math.max(previous.last, Number(session.last_call_ms) || 0);
-    groups.set(name, previous);
-  }
-  app.clients = [...groups.values()].sort((a, b) => b.last - a.last);
   const sidebar = $("sessionList"), grid = $("sessionGrid");
+  $("clearSession").hidden = !app.session;
   sidebar.replaceChildren(); grid.replaceChildren();
-  if (!app.clients.length) {
-    empty(sidebar, "暂无客户端");
+  if (!data.sessions.length) {
+    empty(sidebar, "暂无对话");
     empty(grid, "暂无调用记录");
     return;
   }
-  app.clients.forEach((c) => sidebar.append(clientButton(c, true)));
-  app.clients.forEach((c) => grid.append(clientButton(c, false)));
-  $("clearSession").hidden = !app.client;
+  data.sessions.forEach((session) => sidebar.append(sessionButton(session, true)));
+  data.sessions.forEach((session) => grid.append(sessionButton(session, false)));
 }
 
 function showActiveFilters() {
   const el = $("activeFilters");
   const labels = [];
+  if (app.session) labels.push(sessionLabel(app.session));
   if (app.client) labels.push(`客户端: ${app.client}`);
   if (app.tool) labels.push(`工具: ${app.tool}`);
   if (app.status) labels.push(`状态: ${app.status === "error" ? "失败" : "成功"}`);
@@ -187,6 +186,11 @@ function renderCalls() {
     const time = node("td", "time-cell", prettyTime(call.started_ms));
     const client = node("td");
     client.append(node("div", "client-cell", call.client));
+    if (call.session_id) {
+      const session = node("div", "mini-session", sessionLabel(call));
+      session.title = call.session_id;
+      client.append(session);
+    }
     const method = node("td", "tool-cell", call.name);
     const operation = node("td", "command-cell");
     let preview = call.command_preview || "—";
@@ -263,6 +267,7 @@ async function refresh(more = false) {
   $("refresh").disabled = true;
   $("errorBar").hidden = true;
   const params = new URLSearchParams({ hours: app.hours, limit: 60 });
+  if (app.session) params.set("session", app.session.key);
   if (app.client) params.set("client", app.client);
   if (app.tool) params.set("tool", app.tool);
   if (app.status) params.set("status", app.status);
@@ -272,7 +277,7 @@ async function refresh(more = false) {
     const response = await fetch(`/dashboard/api?${params}`, { cache: "no-store", credentials: "same-origin" });
     if (!response.ok) throw new Error(`HTTP ${response.status}: ${response.status === 401 ? "认证未通过" : "无法读取活动数据"}`);
     const data = await response.json();
-    if (seq !== app.requestSeq) return;
+    if (seq !== app.requestSeq || app.reloadQueued) return;
     app.data = data;
     if (more) {
       app.calls.push(...data.calls);
@@ -297,6 +302,7 @@ async function refresh(more = false) {
 }
 
 function resetFilters() {
+  app.session = null;
   app.client = ""; app.tool = ""; app.status = ""; app.search = "";
   $("clientFilter").value = ""; $("toolFilter").value = "";
   $("statusFilter").value = ""; $("search").value = "";
@@ -313,7 +319,7 @@ function bind() {
   $("toolFilter").addEventListener("change", (e) => { app.tool = e.target.value; refresh(); });
   $("statusFilter").addEventListener("change", (e) => { app.status = e.target.value; refresh(); });
   $("resetFilters").addEventListener("click", resetFilters);
-  $("clearSession").addEventListener("click", () => { app.client = ""; $("clientFilter").value = ""; refresh(); });
+  $("clearSession").addEventListener("click", () => filterSession(null));
   $("loadMore").addEventListener("click", () => refresh(true));
   $("closeDrawer").addEventListener("click", closeDrawer);
   $("drawerOverlay").addEventListener("click", closeDrawer);

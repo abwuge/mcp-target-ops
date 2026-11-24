@@ -188,14 +188,11 @@ fn handle_request(
     let started_ms = activity::now_ms();
     let start = Instant::now();
     let mut observed_caller = caller.clone();
+    let meta = request.params.as_ref().and_then(|p| p.get("_meta"));
     let info = if request.method == "initialize" {
         request.params.as_ref().and_then(|p| p.get("clientInfo"))
     } else {
-        request
-            .params
-            .as_ref()
-            .and_then(|p| p.get("_meta"))
-            .and_then(|meta| meta.get("io.modelcontextprotocol/clientInfo"))
+        meta.and_then(|meta| meta.get("io.modelcontextprotocol/clientInfo"))
     };
     observed_caller.client_name = info
         .and_then(|v| v.get("name"))
@@ -210,6 +207,12 @@ fn handle_request(
     let tool_params = (request.method == "tools/call")
         .then_some(request.params.as_ref())
         .flatten();
+    if let Some(thread_id) = tool_params
+        .and_then(|p| p.pointer("/_meta/threadId"))
+        .and_then(Value::as_str)
+    {
+        observed_caller.group_by_thread(thread_id);
+    }
     let name = tool_params
         .and_then(|p| p.get("name"))
         .and_then(Value::as_str)
@@ -272,6 +275,8 @@ fn handle_request(
                     Arc::clone(&state),
                     request.params.unwrap_or_else(|| json!({})),
                     &caller.job_owner_key,
+                    (observed_caller.grouping == "conversation")
+                        .then_some(observed_caller.key.as_str()),
                 )
                 .map(|output| {
                     audit_result = Some(output.audit);
@@ -472,7 +477,12 @@ struct ToolCallOutput {
     audit: Value,
 }
 
-fn tools_call(state: Arc<AppState>, params: Value, caller_key: &str) -> Result<ToolCallOutput> {
+fn tools_call(
+    state: Arc<AppState>,
+    params: Value,
+    caller_key: &str,
+    completion_key: Option<&str>,
+) -> Result<ToolCallOutput> {
     #[derive(Deserialize)]
     struct ToolCallParams {
         name: String,
@@ -483,14 +493,19 @@ fn tools_call(state: Arc<AppState>, params: Value, caller_key: &str) -> Result<T
     let params: ToolCallParams = serde_json::from_value(params)?;
     let arguments = params.arguments.unwrap_or_else(|| json!({}));
     let options = tools::ResultOptions::from_arguments(&arguments);
-    let attach_completed = !matches!(params.name.as_str(), "job");
-    match tools::call_tool_with_context(Arc::clone(&state), &params.name, arguments, caller_key) {
+    let result = tools::call_tool_with_context(
+        Arc::clone(&state),
+        &params.name,
+        arguments,
+        caller_key,
+        completion_key,
+    );
+    let completed_jobs = completion_key
+        .filter(|_| params.name != "job")
+        .map(|key| state.jobs.take_completed_for_caller(caller_key, key))
+        .unwrap_or_default();
+    match result {
         Ok(mut value) => {
-            let completed_jobs = if attach_completed {
-                state.jobs.take_completed_for_caller(caller_key)
-            } else {
-                Vec::new()
-            };
             if !completed_jobs.is_empty() {
                 if let Some(object) = value.as_object_mut() {
                     object.insert(
@@ -527,11 +542,6 @@ fn tools_call(state: Arc<AppState>, params: Value, caller_key: &str) -> Result<T
             })
         }
         Err(err) => {
-            let completed_jobs = if attach_completed {
-                state.jobs.take_completed_for_caller(caller_key)
-            } else {
-                Vec::new()
-            };
             let mut content = vec![json!({
                 "type": "text",
                 "text": err.to_string(),
@@ -595,6 +605,49 @@ mod tests {
             "io.modelcontextprotocol/clientInfo": {"name":"test-modern-client", "version":"1"},
         });
         json!({"jsonrpc":"2.0", "id":id, "method":method, "params":params})
+    }
+
+    #[test]
+    fn dashboard_groups_tools_by_thread_within_each_grant() {
+        let state = test_state();
+        for (session, owner, thread) in [
+            ("session:first", "oauth-grant:one", Some("thread-a")),
+            ("session:rotated", "oauth-grant:one", Some("thread-a")),
+            ("session:rotated", "oauth-grant:one", Some("thread-b")),
+            ("session:other", "oauth-grant:two", Some("thread-a")),
+            ("oauth-grant:one", "oauth-grant:one", None),
+        ] {
+            let response =
+                call_tool_in_thread(&state, session, owner, thread, "server_info", json!({}));
+            assert!(response.pointer("/result/structuredContent").is_some());
+        }
+        let activity = state.activity.as_ref().unwrap();
+        let data = activity.query(activity::Query::default()).unwrap();
+        let sessions = data["sessions"].as_array().unwrap();
+        assert_eq!(sessions.len(), 4);
+        assert_eq!(
+            sessions
+                .iter()
+                .filter(|s| s["session_id"] == "thread-a")
+                .count(),
+            2
+        );
+        assert!(sessions.iter().any(|s| s["grouping"] == "credential_group"));
+        let selected = sessions.iter().find(|s| s["count"] == 2).unwrap();
+        assert_eq!(selected["session_id"], "thread-a");
+        assert_eq!(selected["grouping"], "conversation");
+        let key = selected["key"].as_str().unwrap();
+        let filtered = activity
+            .query(activity::Query {
+                session: Some(key.into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let calls = filtered["calls"].as_array().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert!(calls.iter().all(|call| call["session_key"] == key));
+        assert!(calls.iter().all(|call| call["session_id"] == "thread-a"));
+        assert_eq!(filtered["sessions"].as_array().unwrap().len(), 4);
     }
 
     #[test]
@@ -762,6 +815,31 @@ mod tests {
         .unwrap()
     }
 
+    fn call_tool_in_thread(
+        state: &Arc<AppState>,
+        session_key: &str,
+        owner_key: &str,
+        thread_id: Option<&str>,
+        name: &str,
+        arguments: Value,
+    ) -> Value {
+        let mut caller = caller_for_key(state, session_key);
+        caller.job_owner_key = owner_key.into();
+        let mut request = modern_request(
+            "tools/call",
+            1,
+            json!({
+                "name": name, "arguments": arguments,
+            }),
+        );
+        if let Some(thread_id) = thread_id {
+            request["params"]["_meta"]["threadId"] = json!(thread_id);
+        }
+        handle_json_value_for_context(Arc::clone(state), request, &caller)
+            .unwrap()
+            .unwrap()
+    }
+
     #[test]
     fn jobs_can_be_read_from_another_session_with_same_grant() {
         let state = test_state();
@@ -846,14 +924,14 @@ mod tests {
     }
 
     #[test]
-    fn completed_job_inbox_follows_authorization_grant_across_sessions() {
+    fn completed_job_inbox_follows_thread_across_sessions() {
         let state = test_state();
         let owner = "oauth-grant:inbox";
-        let started = call_tool_for_owner(
-            Arc::clone(&state),
+        let started = call_tool_in_thread(
+            &state,
             "session:start",
             owner,
-            1,
+            Some("first"),
             "exec",
             json!({
                 "target": "local",
@@ -884,23 +962,29 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
 
-        let unrelated = call_tool_for_owner(
-            Arc::clone(&state),
-            "session:unrelated",
-            "oauth-grant:other",
-            2,
-            "target_current",
-            json!({}),
-        );
-        assert!(unrelated["result"]["structuredContent"]
-            .get("completed_jobs")
-            .is_none());
+        for (other_owner, other_thread) in [
+            ("oauth-grant:other", Some("first")),
+            (owner, Some("second")),
+            (owner, None),
+        ] {
+            let unrelated = call_tool_in_thread(
+                &state,
+                "session:start",
+                other_owner,
+                other_thread,
+                "target_current",
+                json!({}),
+            );
+            assert!(unrelated["result"]["structuredContent"]
+                .get("completed_jobs")
+                .is_none());
+        }
 
-        let delivered = call_tool_for_owner(
-            Arc::clone(&state),
+        let delivered = call_tool_in_thread(
+            &state,
             "session:new",
             owner,
-            3,
+            Some("first"),
             "target_current",
             json!({}),
         );
@@ -911,11 +995,13 @@ mod tests {
         assert_eq!(completed[0]["job_id"], id);
         assert_eq!(completed[0]["stdout"], "delivered-across-sessions");
 
-        let once = call_tool_for_owner(
-            state,
+        assert!(completed[0].get("command").is_none());
+        assert!(completed[0].get("cwd").is_none());
+        let once = call_tool_in_thread(
+            &state,
             "session:another",
             owner,
-            4,
+            Some("first"),
             "target_current",
             json!({}),
         );
@@ -1904,94 +1990,13 @@ mod tests {
     }
 
     #[test]
-    fn completed_jobs_attach_to_next_non_result_tool_call_once() {
-        let state = test_state();
-        let started = call_tool_for(
-            Arc::clone(&state),
-            "session:a",
-            1,
-            "exec",
-            json!({
-                "target": "local",
-                "command": "sleep 0.02; printf queued",
-                "timeout_ms": 5000,
-                "yield_time_ms": 0
-            }),
-        );
-        let job_id = started["result"]["structuredContent"]["job_id"]
-            .as_str()
-            .unwrap()
-            .to_string();
-        // Process completion and pipe EOF are separate events on busy CI runners.
-        // The completion inbox requires EOF, so wait for that rather than a
-        // process state transition that may arrive before output is drained.
-        let started_wait = std::time::Instant::now();
-        loop {
-            let peek = state
-                .jobs
-                .output_for_caller(
-                    crate::tooling::job::JobOutputRequest {
-                        job_id: job_id.clone(),
-                        stdout_since_seq: None,
-                        stderr_since_seq: None,
-                        max_bytes: None,
-                    },
-                    "session:a",
-                )
-                .unwrap();
-            if peek.eof {
-                break;
-            }
-            assert!(started_wait.elapsed() < Duration::from_secs(10));
-            std::thread::sleep(Duration::from_millis(10));
-        }
-
-        let other = call_tool_for(
-            Arc::clone(&state),
-            "session:b",
-            2,
-            "target_current",
-            json!({}),
-        );
-        assert!(other["result"]["structuredContent"]
-            .get("completed_jobs")
-            .is_none());
-
-        let delivered = call_tool_for(
-            Arc::clone(&state),
-            "session:a",
-            3,
-            "target_current",
-            json!({}),
-        );
-        let completed = delivered["result"]["structuredContent"]["completed_jobs"]
-            .as_array()
-            .unwrap();
-        assert_eq!(completed.len(), 1);
-        assert_eq!(completed[0]["job_id"], job_id);
-        assert_eq!(completed[0]["stdout"], "queued");
-        assert!(completed[0].get("command").is_none());
-        assert!(completed[0].get("cwd").is_none());
-
-        let drained = call_tool_for(
-            Arc::clone(&state),
-            "session:a",
-            4,
-            "target_current",
-            json!({}),
-        );
-        assert!(drained["result"]["structuredContent"]
-            .get("completed_jobs")
-            .is_none());
-    }
-
-    #[test]
     fn job_wait_claims_result_before_completion_inbox() {
         let state = test_state();
-        let started = call_tool_for(
-            Arc::clone(&state),
+        let started = call_tool_in_thread(
+            &state,
             "session:a",
-            1,
+            "oauth-grant:test",
+            Some("first"),
             "exec",
             json!({
                 "target": "local",
@@ -2004,16 +2009,24 @@ mod tests {
             .as_str()
             .unwrap()
             .to_string();
-        let waited = call_tool_for(
-            Arc::clone(&state),
+        let waited = call_tool_in_thread(
+            &state,
             "session:a",
-            2,
+            "oauth-grant:test",
+            Some("first"),
             "job",
             json!({ "job_id": job_id, "action": "wait", "wait_ms": 5000 }),
         );
         assert_eq!(waited["result"]["structuredContent"]["stdout"], "waited");
 
-        let next = call_tool_for(state, "session:a", 3, "target_current", json!({}));
+        let next = call_tool_in_thread(
+            &state,
+            "session:a",
+            "oauth-grant:test",
+            Some("first"),
+            "target_current",
+            json!({}),
+        );
         assert!(next["result"]["structuredContent"]
             .get("completed_jobs")
             .is_none());
