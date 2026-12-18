@@ -48,7 +48,7 @@ pub(super) fn split(patch: &str) -> Result<Vec<UnifiedFilePatch>> {
 pub(super) fn resolve_path(base_dir: &str, section: &UnifiedFilePatch) -> Result<String> {
     if section.old_path == "/dev/null" || section.new_path == "/dev/null" {
         return Err(Error::Tool(
-            "multi-file file_patch does not yet support creating or deleting files".to_string(),
+            "multi-file patch does not yet support creating or deleting files".to_string(),
         ));
     }
 
@@ -56,7 +56,7 @@ pub(super) fn resolve_path(base_dir: &str, section: &UnifiedFilePatch) -> Result
     let candidate = strip_git_prefix(&section.new_path);
     if old_path != candidate {
         return Err(Error::Tool(
-            "multi-file file_patch does not yet support file renames".to_string(),
+            "multi-file patch does not yet support file renames".to_string(),
         ));
     }
     if candidate.is_empty() {

@@ -35,17 +35,17 @@ struct PreparedFilePatch {
 pub fn read(state: &AppState, req: FileReadRequest) -> Result<FileReadResponse> {
     if req.path.is_some() && !req.files.is_empty() {
         return Err(Error::Tool(
-            "file_read accepts either path or files, not both".to_string(),
+            "read accepts either path or files, not both".to_string(),
         ));
     }
     if req.path.is_none() && req.files.is_empty() {
         return Err(Error::Tool(
-            "file_read requires path or at least one files entry".to_string(),
+            "read requires path or at least one files entry".to_string(),
         ));
     }
     if req.files.len() > MAX_BATCH_FILE_READS {
         return Err(Error::Tool(format!(
-            "file_read accepts at most {MAX_BATCH_FILE_READS} files per batch"
+            "read accepts at most {MAX_BATCH_FILE_READS} files per batch"
         )));
     }
     if !req.files.is_empty() && (req.start_line.is_some() || req.end_line.is_some()) {
@@ -505,7 +505,7 @@ fn prepare_file_patch(
     let original_bytes = read_bytes(state, target, config, path, timeout)?;
     let original = String::from_utf8(original_bytes).map_err(|_| {
         Error::Tool(format!(
-            "file_patch currently supports UTF-8 text files only: {path}"
+            "write patch currently supports UTF-8 text files only: {path}"
         ))
     })?;
     let old_sha256 = sha256_hex(original.as_bytes());

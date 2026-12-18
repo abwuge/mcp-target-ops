@@ -442,7 +442,7 @@ impl JobRegistry {
         Ok(JobWaitResponse {
             wait_timed_out,
             next_action: wait_timed_out.then_some(
-                "The wait window expired, but the job is still running. Consider giving the user a brief progress update based on the current status and available output before calling job_wait again, so the interface does not appear unresponsive.",
+                "The wait window expired, but the job is still running. Consider giving the user a brief progress update based on the current status and available output before calling job with action=\"wait\" again, so the interface does not appear unresponsive.",
             ),
             output,
         })
@@ -766,6 +766,9 @@ mod tests {
             })
             .unwrap();
         assert!(waited.wait_timed_out);
+        let next_action = waited.next_action.expect("timeout next_action");
+        assert!(next_action.contains("action=\"wait\""));
+        assert!(!next_action.contains("job_wait"));
         assert_eq!(waited.output.status, "running");
         assert!(!waited.output.eof);
         state

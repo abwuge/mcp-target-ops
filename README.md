@@ -244,8 +244,8 @@ Process-wide runtime behavior lives under `[runtime]`:
 | `exec_auto_background_after_ms` | `5000` | Promote an adaptive `exec` to a background job after this foreground window |
 | `stream_default_max_bytes` | `65536` | Default incremental stream/read chunk bound |
 | `stream_max_bytes` | `524288` | Maximum incremental stream/read chunk bound |
-| `job_wait_default_timeout_ms` | `60000` | Default server-side `job_wait` window |
-| `job_wait_max_timeout_ms` | `120000` | Maximum server-side `job_wait` window |
+| `job_wait_default_timeout_ms` | `60000` | Default server-side `job(action="wait")` window |
+| `job_wait_max_timeout_ms` | `120000` | Maximum server-side `job(action="wait")` window |
 | `file_transfer_default_max_bytes` | `26214400` | Default `file_import` / `file_export` transfer limit |
 | `file_export_link_ttl_secs` | `600` | Default link lifetime; hard maximum is 86400 seconds |
 | `file_export_link_single_use` | `false` | Consume a link after the first successful GET; disabled by default to tolerate prefetching |

@@ -38,9 +38,9 @@ stream_default_max_bytes = 65536
 # Maximum bytes allowed for one incremental job/terminal output read. The default
 # above must not exceed this value.
 stream_max_bytes = 524288
-# Default server-side wait window for job_wait when wait_timeout_ms is omitted.
+# Default server-side wait window for job(action="wait") when wait_ms is omitted.
 job_wait_default_timeout_ms = 60000
-# Maximum job_wait window; larger per-call requests are clamped to this value.
+# Maximum job(action="wait") window; larger per-call requests are clamped to this value.
 job_wait_max_timeout_ms = 120000
 # Default file_import/file_export transfer limit. The compiled absolute transfer
 # ceiling is 100 MiB and cannot be raised through configuration.

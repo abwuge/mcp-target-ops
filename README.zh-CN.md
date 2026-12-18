@@ -231,8 +231,8 @@ rewrite_on_start = false
 | `exec_auto_background_after_ms` | `5000` | 自适应 `exec` 在前台等待多久后自动转后台 |
 | `stream_default_max_bytes` | `65536` | 增量流/读取的默认单次字节上限 |
 | `stream_max_bytes` | `524288` | 增量流/读取允许的最大单次字节上限 |
-| `job_wait_default_timeout_ms` | `60000` | `job_wait` 服务端默认等待窗口 |
-| `job_wait_max_timeout_ms` | `120000` | `job_wait` 服务端最大等待窗口 |
+| `job_wait_default_timeout_ms` | `60000` | `job(action="wait")` 服务端默认等待窗口 |
+| `job_wait_max_timeout_ms` | `120000` | `job(action="wait")` 服务端最大等待窗口 |
 | `file_transfer_default_max_bytes` | `26214400` | `file_import` / `file_export` 默认传输上限 |
 | `file_export_link_ttl_secs` | `600` | 下载链接默认有效期；硬上限为 86400 秒 |
 | `file_export_link_single_use` | `false` | 首次成功 GET 后是否失效；默认关闭以兼容预取 |

@@ -164,7 +164,7 @@ fn server_info(state: &AppState, owner_key: &str) -> Value {
         "started_at_debug": format!("{:?}", state.started_at()),
         "notes": [
             "SSH exec, jobs, terminals, and persistent file workers share a per-target OpenSSH ControlMaster when enabled.",
-            "exec and exec_start share the same command-session implementation.",
+            "Foreground exec and promoted background jobs share the same command-session implementation.",
             "The active target is process-scoped; terminal and job sessions remain bound to their original targets.",
             "Enabled downstream MCP servers are listed in downstream_mcp_servers. Discover their tools with mcp_tools_list(server), then invoke them through mcp_tool_call(server, tool, arguments)."
         ]

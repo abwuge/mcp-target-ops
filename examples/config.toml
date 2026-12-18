@@ -27,9 +27,9 @@ stream_default_max_bytes = 65536
 # Maximum number of bytes one incremental job/terminal stream read may request.
 # stream_default_max_bytes must not exceed this value.
 stream_max_bytes = 524288
-# Default server-side wait window for job_wait when wait_timeout_ms is omitted.
+# Default server-side wait window for job(action="wait") when wait_ms is omitted.
 job_wait_default_timeout_ms = 60000
-# Maximum server-side wait window accepted by job_wait. A larger requested value
+# Maximum server-side wait window accepted by job(action="wait"). A larger requested value
 # is clamped to this limit; the default above must not exceed it.
 job_wait_max_timeout_ms = 120000
 # Default maximum size accepted by file_import/file_export. The compiled absolute
@@ -166,7 +166,7 @@ enabled = false
 shell = "bash"
 
 [targets.local.policy]
-# Permit non-interactive exec / exec_batch / exec_start operations.
+# Permit non-interactive exec operations (single and batch commands).
 allow_exec = false
 # Permit persistent interactive PTY sessions.
 allow_terminal = false

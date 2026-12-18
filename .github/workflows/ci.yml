@@ -22,5 +22,9 @@ jobs:
           node --check assets/dashboard-detail.js
       - name: Test
         run: cargo test --locked --all-targets -- --test-threads=2
+      - name: HTTP MCP smoke
+        run: |
+          cargo build --locked
+          python3 tests/mcp_http_smoke.py
       - name: Clippy
         run: cargo clippy --locked --all-targets -- -D warnings
