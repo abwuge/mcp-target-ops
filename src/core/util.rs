@@ -6,6 +6,16 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// Compares two byte slices in constant time without leaking length differences.
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let x = Sha256::digest(a);
+    let y = Sha256::digest(b);
+    x.iter()
+        .zip(y.iter())
+        .fold(0u8, |diff, (&lhs, &rhs)| diff | (lhs ^ rhs))
+        == 0
+}
+
 /// Human-readable seven-digit (28-bit) SHA-256 prefix for file revisions.
 /// The full SHA-256 is still computed for internal integrity checks.
 pub fn revision_from_sha256(full_hash: &str) -> String {
@@ -73,5 +83,15 @@ mod tests {
     #[test]
     fn quotes_single_quotes() {
         assert_eq!(shell_quote("a'b"), "'a'\\''b'");
+    }
+
+    #[test]
+    fn constant_time_eq_handles_equal_different_and_mismatched_lengths() {
+        assert!(constant_time_eq(b"", b""));
+        assert!(constant_time_eq(b"secret-token-123", b"secret-token-123"));
+        assert!(!constant_time_eq(b"secret-token-123", b"secret-token-124"));
+        assert!(!constant_time_eq(b"secret-token", b"secret-token-123"));
+        assert!(!constant_time_eq(b"secret-token-123", b"secret-token"));
+        assert!(!constant_time_eq(b"", b"non-empty"));
     }
 }

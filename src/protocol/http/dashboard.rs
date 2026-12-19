@@ -5,10 +5,10 @@ use crate::{
         config::Config,
         error::{Error, Result},
         state::AppState,
+        util::constant_time_eq,
     },
     protocol::{html::escape, oauth_page},
 };
-use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     io::Read,
@@ -292,16 +292,6 @@ fn dashboard_password(config: &Config) -> Option<&str> {
             .then_some(config.server.oauth_authorization_password.as_deref())
             .flatten()
     })
-}
-
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    // Compare hashes, so verification time is not affected by password length.
-    let x = Sha256::digest(a);
-    let y = Sha256::digest(b);
-    x.iter()
-        .zip(y.iter())
-        .fold(0u8, |diff, (&a, &b)| diff | (a ^ b))
-        == 0
 }
 
 fn failed_logins() -> &'static Mutex<HashMap<String, (Instant, usize)>> {

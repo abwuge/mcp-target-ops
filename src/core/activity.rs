@@ -1,4 +1,6 @@
-use crate::core::{audit::CallDetails, config::ActivityConfig, error::Result};
+use crate::core::{
+    audit::CallDetails, config::ActivityConfig, error::Result, util::constant_time_eq,
+};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use rand::{rngs::OsRng, RngCore};
 use rusqlite::{params, params_from_iter, types::Value as SqlValue, Connection};
@@ -640,16 +642,6 @@ fn session_auth_binding(token: &str, password: &str) -> String {
     hasher.update(token.as_bytes());
     hasher.update(password.as_bytes());
     format!("{:x}", hasher.finalize())
-}
-
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    a.iter()
-        .zip(b.iter())
-        .fold(0u8, |acc, (&x, &y)| acc | (x ^ y))
-        == 0
 }
 
 pub fn now_ms() -> i64 {

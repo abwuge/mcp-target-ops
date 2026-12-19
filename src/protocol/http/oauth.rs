@@ -1,12 +1,12 @@
 use super::{
     endpoint,
     form::{parse_query, parse_urlencoded, required_param},
-    public_base_url,
+    public_base_url, read_request_body,
     response::{
         redirect_with_params, respond_authorization_html, respond_html, respond_json,
         respond_json_with_cache_headers, respond_oauth_error,
     },
-    Params, AUTHORIZATION_SERVER_METADATA_PATH, AUTHORIZE_PATH, FAVICON_PATH,
+    BodyReadError, Params, AUTHORIZATION_SERVER_METADATA_PATH, AUTHORIZE_PATH, FAVICON_PATH,
     PROTECTED_RESOURCE_METADATA_PATH, REGISTER_PATH, TOKEN_PATH,
 };
 use crate::{
@@ -14,6 +14,7 @@ use crate::{
         error::{Error, Result},
         oauth::{AuthorizationCodeRequest, OAuthError, TokenLifetimes, TokenResponse},
         state::AppState,
+        util::constant_time_eq,
     },
     protocol::{html::escape, oauth_page},
 };
@@ -21,6 +22,8 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::sync::Arc;
 use tiny_http::{Method, Request};
+
+const MAX_OAUTH_BODY_BYTES: usize = 64 * 1024;
 
 pub(super) fn handle_request(
     state: Arc<AppState>,
@@ -108,8 +111,13 @@ fn handle_register(state: Arc<AppState>, mut request: Request) -> Result<()> {
         response_types: Vec<String>,
     }
 
-    let mut body = Vec::new();
-    request.as_reader().read_to_end(&mut body)?;
+    let body = match read_request_body(&mut request, MAX_OAUTH_BODY_BYTES) {
+        Ok(body) => body,
+        Err(BodyReadError::TooLarge { limit }) => {
+            return respond_oauth_error(request, 413, oauth_body_too_large_error(limit));
+        }
+        Err(BodyReadError::Io(err)) => return Err(Error::Io(err)),
+    };
     let registration = match serde_json::from_slice::<RegisterRequest>(&body) {
         Ok(value) => value,
         Err(err) => {
@@ -223,8 +231,13 @@ fn handle_authorize(state: Arc<AppState>, mut request: Request, method: Method) 
             Err(err) => return respond_oauth_error(request, 400, err),
         },
         Method::Post => {
-            let mut body = Vec::new();
-            request.as_reader().read_to_end(&mut body)?;
+            let body = match read_request_body(&mut request, MAX_OAUTH_BODY_BYTES) {
+                Ok(body) => body,
+                Err(BodyReadError::TooLarge { limit }) => {
+                    return respond_oauth_error(request, 413, oauth_body_too_large_error(limit));
+                }
+                Err(BodyReadError::Io(err)) => return Err(Error::Io(err)),
+            };
             match parse_urlencoded(std::str::from_utf8(&body).unwrap_or_default()) {
                 Ok(params) => params,
                 Err(err) => return respond_oauth_error(request, 400, err),
@@ -299,7 +312,10 @@ fn handle_authorize(state: Arc<AppState>, mut request: Request, method: Method) 
     }
 
     if let Some(expected_password) = state.config.server.oauth_authorization_password.as_deref() {
-        if params.get("password").map(String::as_str) != Some(expected_password) {
+        if !authorization_password_matches(
+            params.get("password").map(String::as_str),
+            expected_password,
+        ) {
             return respond_authorization_html(
                 request,
                 401,
@@ -340,8 +356,13 @@ fn handle_authorize(state: Arc<AppState>, mut request: Request, method: Method) 
 }
 
 fn handle_token(state: Arc<AppState>, mut request: Request) -> Result<()> {
-    let mut body = Vec::new();
-    request.as_reader().read_to_end(&mut body)?;
+    let body = match read_request_body(&mut request, MAX_OAUTH_BODY_BYTES) {
+        Ok(body) => body,
+        Err(BodyReadError::TooLarge { limit }) => {
+            return respond_oauth_error(request, 413, oauth_body_too_large_error(limit));
+        }
+        Err(BodyReadError::Io(err)) => return Err(Error::Io(err)),
+    };
     let params = match parse_urlencoded(std::str::from_utf8(&body).unwrap_or_default()) {
         Ok(params) => params,
         Err(err) => return respond_oauth_error(request, 400, err),
@@ -512,6 +533,17 @@ fn redirect_authorize_error(request: Request, params: &Params, error: &str) -> R
     )
 }
 
+fn authorization_password_matches(submitted: Option<&str>, expected: &str) -> bool {
+    submitted.is_some_and(|candidate| constant_time_eq(candidate.as_bytes(), expected.as_bytes()))
+}
+
+fn oauth_body_too_large_error(limit: usize) -> OAuthError {
+    OAuthError::new(
+        "invalid_request",
+        format!("request body exceeds maximum size of {limit} bytes"),
+    )
+}
+
 impl From<OAuthError> for Error {
     fn from(err: OAuthError) -> Self {
         Error::Tool(format!("{}: {}", err.error, err.description))
@@ -520,7 +552,11 @@ impl From<OAuthError> for Error {
 
 #[cfg(test)]
 mod tests {
-    use super::redirect_uri_allowed;
+    use super::{
+        authorization_password_matches, oauth_body_too_large_error, redirect_uri_allowed,
+        MAX_OAUTH_BODY_BYTES,
+    };
+    use crate::protocol::http::{read_bounded_body, BodyReadError};
 
     #[test]
     fn redirect_uri_policy_allows_https_and_loopback() {
@@ -531,5 +567,111 @@ mod tests {
         assert!(redirect_uri_allowed("http://127.0.0.1:3000/callback"));
         assert!(redirect_uri_allowed("http://[::1]:3000/callback"));
         assert!(!redirect_uri_allowed("http://example.com/callback"));
+    }
+
+    #[test]
+    fn authorization_password_comparison_requires_exact_match() {
+        assert!(authorization_password_matches(
+            Some("correct-horse"),
+            "correct-horse"
+        ));
+        assert!(!authorization_password_matches(
+            Some("correct-hors"),
+            "correct-horse"
+        ));
+        assert!(!authorization_password_matches(
+            Some("correct-horse!"),
+            "correct-horse"
+        ));
+        assert!(!authorization_password_matches(None, "correct-horse"));
+    }
+
+    #[test]
+    fn oauth_body_limit_accepts_exact_cap_and_rejects_oversized_payloads() {
+        let ok = vec![b'a'; MAX_OAUTH_BODY_BYTES];
+        assert_eq!(
+            read_bounded_body(&ok[..], MAX_OAUTH_BODY_BYTES)
+                .unwrap()
+                .len(),
+            MAX_OAUTH_BODY_BYTES
+        );
+
+        let too_big = vec![b'a'; MAX_OAUTH_BODY_BYTES + 1];
+        match read_bounded_body(&too_big[..], MAX_OAUTH_BODY_BYTES) {
+            Err(BodyReadError::TooLarge { limit }) => {
+                assert_eq!(limit, MAX_OAUTH_BODY_BYTES);
+                let err = oauth_body_too_large_error(limit);
+                assert_eq!(err.error, "invalid_request");
+                assert!(err.description.contains(&limit.to_string()));
+            }
+            other => panic!("expected TooLarge error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn oauth_post_endpoints_return_413_when_body_exceeds_limit() {
+        use super::handle_request;
+        use crate::{
+            core::{config::Config, state::AppState},
+            protocol::http::{AUTHORIZE_PATH, REGISTER_PATH, TOKEN_PATH},
+        };
+        use std::{
+            io::{Read, Write},
+            net::TcpStream,
+            sync::Arc,
+            thread,
+        };
+        use tempfile::tempdir;
+        use tiny_http::{Method, Server};
+
+        let temp = tempdir().expect("temporary directory");
+        let mut config = Config::default();
+        config.server.oauth_enabled = true;
+        config.server.oauth_allow_dynamic_client_registration = true;
+        config.server.runtime_dir = temp.path().join("runtime");
+        config.server.oauth_state_file = None;
+        config.activity.enabled = false;
+        let state = Arc::new(AppState::new(config).expect("state initializes"));
+
+        let server = Server::http("127.0.0.1:0").expect("bind ephemeral port");
+        let addr = server.server_addr().to_ip().expect("tcp address");
+        let endpoints = [REGISTER_PATH, AUTHORIZE_PATH, TOKEN_PATH];
+
+        let server_state = Arc::clone(&state);
+        let worker = thread::spawn(move || {
+            for expected_path in endpoints {
+                let request = server.recv().expect("incoming request");
+                handle_request(
+                    Arc::clone(&server_state),
+                    request,
+                    Method::Post,
+                    expected_path.to_string(),
+                )
+                .expect("handler responds");
+            }
+        });
+
+        let oversized_len = MAX_OAUTH_BODY_BYTES + 1;
+        for path in endpoints {
+            let mut stream = TcpStream::connect(addr).expect("connect to test server");
+            let req = format!(
+                "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {oversized_len}\r\nConnection: close\r\n\r\n"
+            );
+            stream.write_all(req.as_bytes()).expect("write headers");
+            stream.flush().expect("flush headers");
+
+            let mut response = String::new();
+            stream.read_to_string(&mut response).expect("read response");
+            assert!(
+                response.starts_with("HTTP/1.1 413"),
+                "expected 413 for {path}, got: {response}"
+            );
+            assert!(
+                response.contains("\"error\":\"invalid_request\""),
+                "expected OAuth error JSON for {path}, got: {response}"
+            );
+        }
+
+        worker.join().expect("server thread finished");
     }
 }

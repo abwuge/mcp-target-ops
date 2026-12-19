@@ -1,4 +1,4 @@
-use crate::core::state::AppState;
+use crate::core::{state::AppState, util::constant_time_eq};
 use sha2::{Digest, Sha256};
 use tiny_http::Request;
 
@@ -13,17 +13,15 @@ pub(super) fn request_authorized(state: &AppState, request: &Request) -> bool {
         return false;
     };
 
-    if state
-        .config
-        .server
-        .http_bearer_token
-        .as_deref()
-        .is_some_and(|expected| token == expected)
-    {
+    if static_bearer_matches(state.config.server.http_bearer_token.as_deref(), token) {
         return true;
     }
 
     oauth_configured && state.oauth.lock().unwrap().access_token_valid(token)
+}
+
+fn static_bearer_matches(configured: Option<&str>, candidate: &str) -> bool {
+    configured.is_some_and(|expected| constant_time_eq(candidate.as_bytes(), expected.as_bytes()))
 }
 
 pub(super) fn oauth_client_metadata(
@@ -45,7 +43,7 @@ pub(super) fn job_owner_key(state: &AppState, request: &Request) -> String {
     let Some(token) = bearer_token(request) else {
         return "http:anonymous".to_string();
     };
-    if state.config.server.http_bearer_token.as_deref() == Some(token) {
+    if static_bearer_matches(state.config.server.http_bearer_token.as_deref(), token) {
         return format!("static-bearer:{}", token_fingerprint(token));
     }
     if state.config.server.oauth_enabled {
@@ -119,7 +117,7 @@ fn bearer_value(value: &str) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
-    use super::bearer_value;
+    use super::{bearer_value, static_bearer_matches};
 
     #[test]
     fn accepts_bearer_tokens_case_insensitively() {
@@ -133,5 +131,16 @@ mod tests {
         assert_eq!(bearer_value("Bearer"), None);
         assert_eq!(bearer_value("Bearer "), None);
         assert_eq!(bearer_value("Bearer  secret-token"), None);
+    }
+
+    #[test]
+    fn static_bearer_comparison_requires_exact_match() {
+        assert!(static_bearer_matches(Some("secret-token"), "secret-token"));
+        assert!(!static_bearer_matches(Some("secret-token"), "secret-toke"));
+        assert!(!static_bearer_matches(
+            Some("secret-token"),
+            "secret-token-extra"
+        ));
+        assert!(!static_bearer_matches(None, "secret-token"));
     }
 }

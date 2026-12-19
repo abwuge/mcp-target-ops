@@ -12,6 +12,7 @@ use self::response::{
 use crate::{
     core::{
         activity::Caller,
+        config::Config,
         error::{Error, Result},
         state::AppState,
     },
@@ -20,7 +21,12 @@ use crate::{
 use base64::Engine as _;
 use rand::{rngs::OsRng, RngCore};
 use serde_json::{json, Value};
-use std::{collections::BTreeMap, sync::Arc, thread};
+use std::{
+    collections::BTreeMap,
+    io::{self, Read},
+    sync::Arc,
+    thread,
+};
 use tiny_http::{Method, Request, Server};
 
 const MCP_PATH: &str = "/mcp";
@@ -32,8 +38,48 @@ const TOKEN_PATH: &str = "/oauth/token";
 const REGISTER_PATH: &str = "/oauth/register";
 const DOWNLOAD_PREFIX: &str = "/downloads/";
 const APP_ICON: &[u8] = include_bytes!("../../../assets/mcp-target-ops.ico");
+const MIN_MCP_BODY_BYTES: usize = 64 * 1024 * 1024;
 
 pub(super) type Params = BTreeMap<String, String>;
+
+#[derive(Debug)]
+pub(super) enum BodyReadError {
+    TooLarge { limit: usize },
+    Io(io::Error),
+}
+
+pub(super) fn read_bounded_body<R: Read>(
+    reader: R,
+    max_bytes: usize,
+) -> std::result::Result<Vec<u8>, BodyReadError> {
+    let mut body = Vec::new();
+    reader
+        .take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut body)
+        .map_err(BodyReadError::Io)?;
+    if body.len() > max_bytes {
+        return Err(BodyReadError::TooLarge { limit: max_bytes });
+    }
+    Ok(body)
+}
+
+pub(super) fn read_request_body(
+    request: &mut Request,
+    max_bytes: usize,
+) -> std::result::Result<Vec<u8>, BodyReadError> {
+    if request.body_length().is_some_and(|len| len > max_bytes) {
+        return Err(BodyReadError::TooLarge { limit: max_bytes });
+    }
+    read_bounded_body(request.as_reader(), max_bytes)
+}
+
+fn max_mcp_body_bytes(config: &Config) -> usize {
+    config
+        .runtime
+        .file_transfer_default_max_bytes
+        .saturating_mul(2)
+        .max(MIN_MCP_BODY_BYTES)
+}
 
 pub fn serve_http(state: Arc<AppState>, addr: &str) -> Result<()> {
     let server = Server::http(addr)
@@ -77,8 +123,19 @@ fn handle_request(state: Arc<AppState>, mut request: Request) -> Result<()> {
             let user_agent = header_value(&request, "user-agent").map(str::to_string);
             let (oauth_client_id, oauth_client_name) =
                 auth::oauth_client_metadata(&state, &request);
-            let mut body = Vec::new();
-            request.as_reader().read_to_end(&mut body)?;
+            let body = match read_request_body(&mut request, max_mcp_body_bytes(&state.config)) {
+                Ok(body) => body,
+                Err(BodyReadError::TooLarge { limit }) => {
+                    return respond_mcp_error(
+                        request,
+                        None,
+                        413,
+                        -32600,
+                        &format!("request body exceeds maximum size of {limit} bytes"),
+                    );
+                }
+                Err(BodyReadError::Io(err)) => return Err(Error::Io(err)),
+            };
             let parsed = serde_json::from_slice::<Value>(&body).ok();
             let modern = parsed.as_ref().is_some_and(|value| {
                 value.get("method").and_then(Value::as_str) == Some("server/discover")
@@ -457,5 +514,39 @@ mod tests {
     #[test]
     fn embedded_icon_is_an_ico_file() {
         assert_eq!(&APP_ICON[..4], &[0, 0, 1, 0]);
+    }
+
+    #[test]
+    fn bounded_body_reader_enforces_limit_without_unbounded_reads() {
+        use super::{read_bounded_body, BodyReadError};
+        use std::io::Read;
+
+        assert_eq!(read_bounded_body(&b"hello"[..], 5).unwrap(), b"hello");
+        assert_eq!(read_bounded_body(&b"hello"[..], 16).unwrap(), b"hello");
+
+        match read_bounded_body(&b"hello!"[..], 5) {
+            Err(BodyReadError::TooLarge { limit }) => assert_eq!(limit, 5),
+            other => panic!("expected TooLarge, got {other:?}"),
+        }
+
+        // Verify an infinite stream stops after reading limit + 1 bytes.
+        let mut repeated = std::io::repeat(b'x');
+        match read_bounded_body(repeated.by_ref(), 1024) {
+            Err(BodyReadError::TooLarge { limit }) => assert_eq!(limit, 1024),
+            other => panic!("expected TooLarge on infinite stream, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn mcp_body_limit_scales_with_file_transfer_limit_and_keeps_floor() {
+        use super::{max_mcp_body_bytes, MIN_MCP_BODY_BYTES};
+        use crate::core::config::Config;
+
+        let mut config = Config::default();
+        // Default 25 MiB * 2 = 50 MiB, clamped up to 64 MiB floor.
+        assert_eq!(max_mcp_body_bytes(&config), MIN_MCP_BODY_BYTES);
+
+        config.runtime.file_transfer_default_max_bytes = 50 * 1024 * 1024;
+        assert_eq!(max_mcp_body_bytes(&config), 100 * 1024 * 1024);
     }
 }

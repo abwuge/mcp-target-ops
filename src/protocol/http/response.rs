@@ -187,20 +187,26 @@ pub(super) fn respond_empty(request: Request, status: u16) -> Result<()> {
     request.respond(response).map_err(Error::Io)
 }
 
-pub(super) fn respond_empty_with_allow(request: Request, status: u16) -> Result<()> {
+const CORS_ALLOW_HEADERS: &str =
+    "authorization, content-type, mcp-session-id, mcp-protocol-version, mcp-method, mcp-name";
+
+fn empty_with_allow_response(status: u16) -> Response<std::io::Empty> {
     let mut response = Response::empty(StatusCode(status));
     response.add_header(header("Allow", "GET, POST, DELETE, OPTIONS"));
     response.add_header(header(
         "Access-Control-Allow-Methods",
         "GET, POST, DELETE, OPTIONS",
     ));
-    response.add_header(header(
-        "Access-Control-Allow-Headers",
-        "authorization, content-type, mcp-session-id",
-    ));
+    response.add_header(header("Access-Control-Allow-Headers", CORS_ALLOW_HEADERS));
     response.add_header(header("Access-Control-Max-Age", "86400"));
     add_common_headers(&mut response);
-    request.respond(response).map_err(Error::Io)
+    response
+}
+
+pub(super) fn respond_empty_with_allow(request: Request, status: u16) -> Result<()> {
+    request
+        .respond(empty_with_allow_response(status))
+        .map_err(Error::Io)
 }
 
 pub(super) fn redirect_with_params(
@@ -244,7 +250,34 @@ fn header(name: &str, value: &str) -> Header {
 
 #[cfg(test)]
 mod tests {
-    use super::{ascii_filename, html_csp};
+    use super::{ascii_filename, empty_with_allow_response, html_csp};
+
+    #[test]
+    fn cors_preflight_allows_modern_mcp_headers() {
+        let response = empty_with_allow_response(204);
+        assert_eq!(response.status_code().0, 204);
+        let allow_headers = response
+            .headers()
+            .iter()
+            .find(|header| header.field.equiv("Access-Control-Allow-Headers"))
+            .expect("Access-Control-Allow-Headers header present")
+            .value
+            .as_str();
+        let headers: Vec<&str> = allow_headers.split(',').map(str::trim).collect();
+        for required in [
+            "authorization",
+            "content-type",
+            "mcp-session-id",
+            "mcp-protocol-version",
+            "mcp-method",
+            "mcp-name",
+        ] {
+            assert!(
+                headers.contains(&required),
+                "missing CORS allowed header {required} in {allow_headers:?}"
+            );
+        }
+    }
 
     #[test]
     fn download_filename_fallback_is_header_safe() {

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """End-to-end modern MCP HTTP checks against an isolated Target Ops process."""
+import http.client
 import json
 import os
 from pathlib import Path
@@ -84,6 +85,38 @@ enabled = false
                         + (Path(temp) / "server.log").read_text()[-1500:]
                     )
                 url = f"http://127.0.0.1:{port}/mcp"
+
+                preflight = urllib.request.Request(
+                    url,
+                    method="OPTIONS",
+                    headers={
+                        "Origin": "https://example.com",
+                        "Access-Control-Request-Method": "POST",
+                        "Access-Control-Request-Headers": (
+                            "authorization, content-type, mcp-protocol-version, "
+                            "mcp-method, mcp-name"
+                        ),
+                    },
+                )
+                with urllib.request.urlopen(preflight, timeout=5) as response:
+                    assert response.status == 204
+                    allow_headers = {
+                        h.strip().lower()
+                        for h in (response.headers.get("Access-Control-Allow-Headers") or "").split(",")
+                        if h.strip()
+                    }
+                    for required in (
+                        "authorization",
+                        "content-type",
+                        "mcp-session-id",
+                        "mcp-protocol-version",
+                        "mcp-method",
+                        "mcp-name",
+                    ):
+                        assert required in allow_headers, (
+                            f"missing {required!r} in Access-Control-Allow-Headers={allow_headers!r}"
+                        )
+
                 status, headers, result = rpc(
                     url, "tools/call", 1, {"name": "target_list", "arguments": {}}
                 )
@@ -127,8 +160,22 @@ enabled = false
                     headers={"Mcp-Session-Id": "ignored-old-session"},
                 )
                 assert status == 200 and "Mcp-Session-Id" not in headers
-                print("PASS: modern direct tools/call, discovery, tools/list, "
-                      "404/400 validation, legacy handshake, stateless requests")
+
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                try:
+                    conn.putrequest("POST", "/mcp")
+                    conn.putheader("Content-Type", "application/json")
+                    conn.putheader("Content-Length", str(64 * 1024 * 1024 + 1))
+                    conn.endheaders()
+                    resp = conn.getresponse()
+                    payload = json.loads(resp.read().decode())
+                    assert resp.status == 413
+                    assert payload["error"]["code"] == -32600
+                finally:
+                    conn.close()
+
+                print("PASS: CORS preflight, modern direct tools/call, discovery, tools/list, "
+                      "404/400/413 validation, legacy handshake, stateless requests")
             finally:
                 server.terminate()
                 try:
