@@ -31,19 +31,39 @@ pub fn read_file(
     }
 }
 
-pub fn write_file(
-    sessions: &SshSessionRegistry,
-    target_name: &str,
-    ssh: &SshTargetConfig,
-    path: &str,
-    bytes: &[u8],
-    mode: Option<u32>,
-    timeout: Duration,
-) -> Result<()> {
-    let mode_arg = mode.map(|value| format!("{value:o}")).unwrap_or_default();
+const FILE_MODE_SCRIPT: &str =
+    r#"stat -c "%a" -- "$1" 2>/dev/null || stat -f "%Lp" -- "$1" 2>/dev/null"#;
+
+const MOVE_PATH_SCRIPT: &str = r#"
+src=$1
+dst=$2
+overwrite=$3
+if [ ! -e "$src" ] && [ ! -L "$src" ]; then
+    printf "%s\n" "source path does not exist: $src" >&2
+    exit 2
+fi
+if [ "$overwrite" != 1 ] && { [ -e "$dst" ] || [ -L "$dst" ]; }; then
+    printf "%s\n" "destination already exists: $dst" >&2
+    exit 2
+fi
+if [ "$src" = "$dst" ] || { [ ! -L "$src" ] && [ ! -L "$dst" ] && [ "$src" -ef "$dst" ] 2>/dev/null; }; then
+    exit 0
+fi
+if [ -d "$dst" ] && [ ! -L "$dst" ]; then
+    printf "%s\n" "refusing to overwrite an existing directory: $dst" >&2
+    exit 2
+fi
+mv -f -- "$src" "$dst" || exit 1
+"#;
+
+fn build_write_file_script(bytes: &[u8]) -> String {
     let mut script = r#"
 p=$1
 requested_mode=$2
+if [ -d "$p" ] && [ ! -L "$p" ]; then
+    printf "%s\n" "refusing to overwrite an existing directory: $p" >&2
+    exit 2
+fi
 parent=${p%/*}
 if [ "$parent" = "$p" ]; then
     parent=.
@@ -58,15 +78,18 @@ if [ -z "$base" ]; then
 fi
 if [ -n "$requested_mode" ]; then
     final_mode=$requested_mode
-elif [ -e "$p" ] || [ -L "$p" ]; then
-    final_mode=$(stat -c "%a" "$p" 2>/dev/null || stat -f "%Lp" "$p" 2>/dev/null || printf "")
+elif [ -e "$p" ]; then
+    final_mode=$(stat -L -c "%a" -- "$p" 2>/dev/null || stat -L -f "%Lp" -- "$p" 2>/dev/null || printf "")
+    if [ -z "$final_mode" ]; then
+        final_mode=644
+    fi
 else
     final_mode=644
 fi
-mkdir -p "$parent" || exit 1
-tmp=$(mktemp "$parent/.$base.XXXXXX") || exit 1
+mkdir -p -- "$parent" || exit 1
+tmp=$(mktemp -- "$parent/.$base.XXXXXX") || exit 1
 cleanup() {
-    rm -f "$tmp"
+    rm -f -- "$tmp"
 }
 trap cleanup EXIT HUP INT TERM
 : > "$tmp" || exit 1
@@ -76,12 +99,26 @@ trap cleanup EXIT HUP INT TERM
     script.push_str(
         r#"
 if [ -n "$final_mode" ]; then
-    chmod "$final_mode" "$tmp" || exit 1
+    chmod -- "$final_mode" "$tmp" || exit 1
 fi
-mv -f "$tmp" "$p" || exit 1
+mv -f -- "$tmp" "$p" || exit 1
 trap - EXIT HUP INT TERM
 "#,
     );
+    script
+}
+
+pub fn write_file(
+    sessions: &SshSessionRegistry,
+    target_name: &str,
+    ssh: &SshTargetConfig,
+    path: &str,
+    bytes: &[u8],
+    mode: Option<u32>,
+    timeout: Duration,
+) -> Result<()> {
+    let mode_arg = mode.map(|value| format!("{value:o}")).unwrap_or_default();
+    let script = build_write_file_script(bytes);
     let output = run_script(
         sessions,
         target_name,
@@ -111,7 +148,7 @@ pub fn file_mode(
         sessions,
         target_name,
         ssh,
-        r#"stat -c "%a" "$1" 2>/dev/null || stat -f "%Lp" "$1" 2>/dev/null"#,
+        FILE_MODE_SCRIPT,
         &[path],
         timeout,
     )?;
@@ -191,28 +228,11 @@ pub fn move_path(
     timeout: Duration,
 ) -> Result<()> {
     let overwrite_arg = if overwrite { "1" } else { "0" };
-    let script = r#"
-src=$1
-dst=$2
-overwrite=$3
-if [ "$overwrite" != 1 ] && { [ -e "$dst" ] || [ -L "$dst" ]; }; then
-    printf "%s\n" "destination already exists: $dst" >&2
-    exit 2
-fi
-if [ "$overwrite" = 1 ]; then
-    if [ -d "$dst" ] && [ ! -L "$dst" ]; then
-        printf "%s\n" "refusing to overwrite an existing directory: $dst" >&2
-        exit 2
-    fi
-    rm -f "$dst" || exit 1
-fi
-mv "$src" "$dst" || exit 1
-"#;
     let output = run_script(
         sessions,
         target_name,
         ssh,
-        script,
+        MOVE_PATH_SCRIPT,
         &[source, destination, overwrite_arg],
         timeout,
     )?;
@@ -267,5 +287,180 @@ fn append_printf_chunks(script: &mut String, bytes: &[u8]) {
         script.push_str("printf '%b' ");
         script.push_str(&shell_quote(&escaped));
         script.push_str(" >> \"$tmp\" || exit 1\n");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{build_write_file_script, FILE_MODE_SCRIPT, MOVE_PATH_SCRIPT};
+
+    #[test]
+    fn write_file_script_hardens_directory_guard_delimiters_and_dangling_mode() {
+        let script = build_write_file_script(b"hello");
+        assert!(script.contains(r#"if [ -d "$p" ] && [ ! -L "$p" ]; then"#));
+        assert!(script.contains(r#"mkdir -p -- "$parent""#));
+        assert!(script.contains(r#"mktemp -- "$parent/.$base.XXXXXX""#));
+        assert!(script.contains(r#"rm -f -- "$tmp""#));
+        assert!(script.contains(r#"chmod -- "$final_mode" "$tmp""#));
+        assert!(script.contains(r#"mv -f -- "$tmp" "$p""#));
+        assert!(script.contains(r#"stat -L -c "%a" -- "$p""#));
+        assert!(script.contains(r#"stat -L -f "%Lp" -- "$p""#));
+        assert!(script.contains("if [ -z \"$final_mode\" ]; then\n        final_mode=644"));
+    }
+
+    #[test]
+    fn file_mode_and_move_scripts_use_option_delimiters_and_atomic_mv() {
+        assert!(FILE_MODE_SCRIPT.contains(r#"stat -c "%a" -- "$1""#));
+        assert!(FILE_MODE_SCRIPT.contains(r#"stat -f "%Lp" -- "$1""#));
+
+        assert!(MOVE_PATH_SCRIPT.contains(r#"if [ ! -e "$src" ] && [ ! -L "$src" ]; then"#));
+        assert!(MOVE_PATH_SCRIPT.contains(r#"[ "$src" = "$dst" ]"#));
+        assert!(MOVE_PATH_SCRIPT.contains(r#"[ "$src" -ef "$dst" ]"#));
+        assert!(MOVE_PATH_SCRIPT.contains(r#"if [ -d "$dst" ] && [ ! -L "$dst" ]; then"#));
+        assert!(MOVE_PATH_SCRIPT.contains(r#"mv -f -- "$src" "$dst""#));
+        assert!(
+            !MOVE_PATH_SCRIPT.contains(r#"rm -f "$dst""#),
+            "move script must not pre-delete destination before mv"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ssh_scripts_execute_safely_on_unix_shell() {
+        use std::{
+            fs,
+            os::unix::fs::{symlink, PermissionsExt},
+            process::Command,
+        };
+        use tempfile::tempdir;
+
+        let dir = tempdir().unwrap();
+
+        // 1. write_file refuses overwriting an existing directory.
+        let existing_dir = dir.path().join("target_dir");
+        fs::create_dir(&existing_dir).unwrap();
+        let write_script = build_write_file_script(b"payload");
+        let output = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(&write_script)
+            .arg("sh")
+            .arg(&existing_dir)
+            .arg("")
+            .output()
+            .unwrap();
+        assert!(
+            !output.status.success(),
+            "write_file must refuse directory target"
+        );
+        assert!(String::from_utf8_lossy(&output.stderr)
+            .contains("refusing to overwrite an existing directory"));
+        assert_eq!(
+            fs::read_dir(&existing_dir).unwrap().count(),
+            0,
+            "write_file must not move temp file inside directory"
+        );
+
+        // 2. write_file replacing a dangling symlink falls back to 0644 instead of mktemp 0600.
+        let dangling = dir.path().join("dangling.txt");
+        symlink(dir.path().join("nonexistent-target"), &dangling).unwrap();
+        let output = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(&write_script)
+            .arg("sh")
+            .arg(&dangling)
+            .arg("")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "write_file should replace dangling symlink: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(fs::read(&dangling).unwrap(), b"payload");
+        let mode = fs::symlink_metadata(&dangling)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            mode, 0o644,
+            "dangling symlink replacement must default to 0644"
+        );
+
+        // 3. write_file and move_path handle dash-prefixed relative paths safely.
+        let output = Command::new("/bin/sh")
+            .current_dir(dir.path())
+            .arg("-c")
+            .arg(&write_script)
+            .arg("sh")
+            .arg("-dash-dir/-dash-file.txt")
+            .arg("")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "write_file must handle dash-prefixed paths: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            fs::read(dir.path().join("-dash-dir/-dash-file.txt")).unwrap(),
+            b"payload"
+        );
+
+        // 4. move_path with missing source and overwrite=1 preserves destination.
+        let keep = dir.path().join("-keep.txt");
+        fs::write(&keep, b"original").unwrap();
+        let output = Command::new("/bin/sh")
+            .current_dir(dir.path())
+            .arg("-c")
+            .arg(MOVE_PATH_SCRIPT)
+            .arg("sh")
+            .arg("-missing.txt")
+            .arg("-keep.txt")
+            .arg("1")
+            .output()
+            .unwrap();
+        assert!(
+            !output.status.success(),
+            "move_path must fail when source is missing"
+        );
+        assert!(String::from_utf8_lossy(&output.stderr).contains("source path does not exist"));
+        assert_eq!(fs::read(&keep).unwrap(), b"original");
+
+        // 5. move_path with source == destination (and equivalent path) preserves original file.
+        let output = Command::new("/bin/sh")
+            .current_dir(dir.path())
+            .arg("-c")
+            .arg(MOVE_PATH_SCRIPT)
+            .arg("sh")
+            .arg("-keep.txt")
+            .arg("./-keep.txt")
+            .arg("1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "move_path on same file should succeed as no-op: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(fs::read(&keep).unwrap(), b"original");
+
+        // 6. move_path atomically replaces dash-prefixed destination.
+        let output = Command::new("/bin/sh")
+            .current_dir(dir.path())
+            .arg("-c")
+            .arg(MOVE_PATH_SCRIPT)
+            .arg("sh")
+            .arg("-dash-dir/-dash-file.txt")
+            .arg("-keep.txt")
+            .arg("1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "move_path should overwrite dash-prefixed file: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(fs::read(&keep).unwrap(), b"payload");
     }
 }

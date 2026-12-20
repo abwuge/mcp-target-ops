@@ -10,10 +10,13 @@ use std::{
 };
 
 const TOKEN_BYTES: usize = 32;
+const DEFAULT_MAX_ENTRIES: usize = 64;
+const DEFAULT_MAX_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 struct DownloadEntry {
     path: PathBuf,
+    bytes: u64,
     file_name: String,
     mime_type: String,
     sha256: String,
@@ -36,11 +39,26 @@ pub struct DownloadFile {
 
 pub struct DownloadRegistry {
     dir: PathBuf,
+    max_entries: usize,
+    max_total_bytes: u64,
     entries: Mutex<HashMap<String, DownloadEntry>>,
 }
 
 impl DownloadRegistry {
     pub fn new(runtime_dir: &Path) -> Result<Self> {
+        Self::with_limits(runtime_dir, DEFAULT_MAX_ENTRIES, DEFAULT_MAX_TOTAL_BYTES)
+    }
+
+    pub fn with_limits(
+        runtime_dir: &Path,
+        max_entries: usize,
+        max_total_bytes: u64,
+    ) -> Result<Self> {
+        if max_entries == 0 || max_total_bytes == 0 {
+            return Err(Error::Config(
+                "download registry limits must be greater than zero".to_string(),
+            ));
+        }
         let dir = runtime_dir.join("downloads");
         fs::create_dir_all(&dir).map_err(|err| {
             Error::Config(format!(
@@ -61,6 +79,8 @@ impl DownloadRegistry {
         purge_dir(&dir)?;
         Ok(Self {
             dir,
+            max_entries,
+            max_total_bytes,
             entries: Mutex::new(HashMap::new()),
         })
     }
@@ -86,6 +106,23 @@ impl DownloadRegistry {
             .ok_or_else(|| Error::Tool("download link ttl is too large".to_string()))?;
         let mut entries = self.entries.lock().unwrap();
         cleanup_expired(&mut entries, now);
+
+        if entries.len() >= self.max_entries {
+            return Err(Error::Tool(format!(
+                "download staging entry limit reached: at most {} active downloads allowed",
+                self.max_entries
+            )));
+        }
+        let new_bytes = bytes.len() as u64;
+        let current_bytes: u64 = entries
+            .values()
+            .fold(0_u64, |acc, entry| acc.saturating_add(entry.bytes));
+        if current_bytes.saturating_add(new_bytes) > self.max_total_bytes {
+            return Err(Error::Tool(format!(
+                "download staging byte quota exceeded: {} + {} bytes > {} bytes",
+                current_bytes, new_bytes, self.max_total_bytes
+            )));
+        }
 
         for _ in 0..8 {
             let token = random_token();
@@ -114,6 +151,7 @@ impl DownloadRegistry {
                 token.clone(),
                 DownloadEntry {
                     path,
+                    bytes: new_bytes,
                     file_name,
                     mime_type,
                     sha256,
@@ -268,5 +306,128 @@ mod tests {
         let registry = DownloadRegistry::new(temp.path()).unwrap();
         assert!(registry.open("../secret").unwrap().is_none());
         assert!(registry.open(&"A".repeat(64)).unwrap().is_none());
+    }
+
+    #[test]
+    fn enforces_entry_limit_and_reclaims_on_single_use_consume() {
+        let temp = tempdir().unwrap();
+        let registry = DownloadRegistry::with_limits(temp.path(), 2, 1024).unwrap();
+        let staging_dir = temp.path().join("downloads");
+        let count_files = || fs::read_dir(&staging_dir).unwrap().count();
+
+        let first = registry
+            .issue(
+                b"one",
+                "1.txt".to_string(),
+                "text/plain".to_string(),
+                "sha1".to_string(),
+                Duration::from_secs(60),
+                true,
+            )
+            .unwrap();
+        let _second = registry
+            .issue(
+                b"two",
+                "2.txt".to_string(),
+                "text/plain".to_string(),
+                "sha2".to_string(),
+                Duration::from_secs(60),
+                false,
+            )
+            .unwrap();
+        assert_eq!(count_files(), 2);
+
+        let err = registry
+            .issue(
+                b"three",
+                "3.txt".to_string(),
+                "text/plain".to_string(),
+                "sha3".to_string(),
+                Duration::from_secs(60),
+                false,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::Tool(_)),
+            "expected Error::Tool, got {err:?}"
+        );
+        assert_eq!(
+            count_files(),
+            2,
+            "rejected issue must not leave orphan staging files"
+        );
+
+        // Consuming the single-use entry frees both entry count and staging file.
+        assert!(registry.open(&first.token).unwrap().is_some());
+        assert_eq!(count_files(), 1);
+
+        let third = registry
+            .issue(
+                b"three",
+                "3.txt".to_string(),
+                "text/plain".to_string(),
+                "sha3".to_string(),
+                Duration::from_secs(60),
+                false,
+            )
+            .unwrap();
+        assert!(registry.open(&third.token).unwrap().is_some());
+        assert_eq!(count_files(), 2);
+    }
+
+    #[test]
+    fn enforces_byte_quota_and_reclaims_after_expiry_without_orphans() {
+        let temp = tempdir().unwrap();
+        let registry = DownloadRegistry::with_limits(temp.path(), 10, 10).unwrap();
+        let staging_dir = temp.path().join("downloads");
+        let count_files = || fs::read_dir(&staging_dir).unwrap().count();
+
+        let _short_lived = registry
+            .issue(
+                b"123456",
+                "a.bin".to_string(),
+                "application/octet-stream".to_string(),
+                "sha-a".to_string(),
+                Duration::from_millis(25),
+                false,
+            )
+            .unwrap();
+        assert_eq!(count_files(), 1);
+
+        // 6 + 5 = 11 > 10 must be rejected without creating an orphan file.
+        let err = registry
+            .issue(
+                b"12345",
+                "b.bin".to_string(),
+                "application/octet-stream".to_string(),
+                "sha-b".to_string(),
+                Duration::from_secs(60),
+                false,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::Tool(_)),
+            "expected Error::Tool, got {err:?}"
+        );
+        assert_eq!(
+            count_files(),
+            1,
+            "rejected issue must not leave orphan staging files"
+        );
+
+        // After the short-lived entry expires, cleanup reclaims its byte budget and deletes its file.
+        std::thread::sleep(Duration::from_millis(40));
+        let issued = registry
+            .issue(
+                b"1234567890",
+                "full.bin".to_string(),
+                "application/octet-stream".to_string(),
+                "sha-full".to_string(),
+                Duration::from_secs(60),
+                false,
+            )
+            .unwrap();
+        assert_eq!(count_files(), 1);
+        assert!(registry.open(&issued.token).unwrap().is_some());
     }
 }

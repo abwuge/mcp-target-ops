@@ -555,25 +555,10 @@ pub fn move_path(state: &AppState, req: FileMoveRequest) -> Result<FileMoveRespo
         req.timeout_ms
             .unwrap_or_else(|| policy::target_policy(config).default_timeout_ms),
     );
-    let destination_exists = file_exists(state, &target, config, &req.destination, timeout)?;
-    if destination_exists && !req.overwrite {
-        return Err(Error::Tool(
-            "destination already exists; set overwrite=true to replace it".to_string(),
-        ));
-    }
 
     match (target.clone(), config) {
         (TargetId::Local, TargetConfig::Local(_)) => {
-            if req.overwrite && destination_exists {
-                let metadata = fs::symlink_metadata(&req.destination)?;
-                if metadata.is_dir() && !metadata.file_type().is_symlink() {
-                    return Err(Error::Tool(
-                        "refusing to overwrite an existing directory".to_string(),
-                    ));
-                }
-                fs::remove_file(&req.destination)?;
-            }
-            fs::rename(&req.source, &req.destination)?;
+            move_local_path(&req.source, &req.destination, req.overwrite)?;
         }
         (TargetId::Ssh(name), TargetConfig::Ssh(ssh_config)) => ssh::move_path(
             &state.ssh_sessions,
@@ -597,6 +582,68 @@ pub fn move_path(state: &AppState, req: FileMoveRequest) -> Result<FileMoveRespo
         destination: req.destination,
         moved: true,
     })
+}
+
+fn move_local_path(source: &str, destination: &str, overwrite: bool) -> Result<()> {
+    let src_meta = fs::symlink_metadata(source).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            Error::Tool(format!("source path does not exist: {source}"))
+        } else {
+            Error::Io(err)
+        }
+    })?;
+    let dst_meta = match fs::symlink_metadata(destination) {
+        Ok(meta) => Some(meta),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => return Err(Error::Io(err)),
+    };
+
+    if let Some(dst_meta) = &dst_meta {
+        if !overwrite {
+            return Err(Error::Tool(
+                "destination already exists; set overwrite=true to replace it".to_string(),
+            ));
+        }
+        if is_same_local_path(source, destination, &src_meta, dst_meta) {
+            return Ok(());
+        }
+        if dst_meta.is_dir() && !dst_meta.file_type().is_symlink() {
+            return Err(Error::Tool(
+                "refusing to overwrite an existing directory".to_string(),
+            ));
+        }
+    }
+
+    fs::rename(source, destination)?;
+    Ok(())
+}
+
+fn is_same_local_path(
+    source: &str,
+    destination: &str,
+    src_meta: &fs::Metadata,
+    dst_meta: &fs::Metadata,
+) -> bool {
+    if std::path::Path::new(source) == std::path::Path::new(destination) {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if src_meta.dev() == dst_meta.dev() && src_meta.ino() == dst_meta.ino() {
+            return true;
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (src_meta, dst_meta);
+        if let (Ok(src_canon), Ok(dst_canon)) =
+            (fs::canonicalize(source), fs::canonicalize(destination))
+        {
+            return src_canon == dst_canon;
+        }
+    }
+    false
 }
 
 fn select_line_range(
@@ -671,5 +718,87 @@ mod tests {
         assert_eq!(parse_mode("0755").unwrap(), 0o755);
         assert_eq!(parse_mode("644").unwrap(), 0o644);
         assert!(parse_mode("0899").is_err());
+    }
+
+    #[test]
+    fn move_local_path_preserves_destination_on_missing_source_and_same_path() {
+        use tempfile::tempdir;
+
+        let dir = tempdir().unwrap();
+        let existing = dir.path().join("important.txt");
+        let missing = dir.path().join("does-not-exist.txt");
+        fs::write(&existing, b"keep-me").unwrap();
+
+        // Missing source with overwrite=true must fail and NOT delete destination.
+        let err = move_local_path(
+            &missing.to_string_lossy(),
+            &existing.to_string_lossy(),
+            true,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, Error::Tool(_)),
+            "expected Tool error, got {err:?}"
+        );
+        assert_eq!(fs::read(&existing).unwrap(), b"keep-me");
+
+        // source == destination with overwrite=true must preserve the file intact.
+        move_local_path(
+            &existing.to_string_lossy(),
+            &existing.to_string_lossy(),
+            true,
+        )
+        .unwrap();
+        assert_eq!(fs::read(&existing).unwrap(), b"keep-me");
+
+        // Equivalent path (dir/./important.txt) with overwrite=true must also preserve the file.
+        let alias = dir.path().join(".").join("important.txt");
+        move_local_path(&existing.to_string_lossy(), &alias.to_string_lossy(), true).unwrap();
+        assert_eq!(fs::read(&existing).unwrap(), b"keep-me");
+
+        // Refusing to overwrite an existing non-symlink directory still holds.
+        let target_dir = dir.path().join("subdir");
+        fs::create_dir(&target_dir).unwrap();
+        let dir_err = move_local_path(
+            &existing.to_string_lossy(),
+            &target_dir.to_string_lossy(),
+            true,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(dir_err, Error::Tool(_)),
+            "expected Tool error when overwriting dir, got {dir_err:?}"
+        );
+        assert!(target_dir.is_dir());
+        assert_eq!(fs::read(&existing).unwrap(), b"keep-me");
+
+        // Moving a directory onto an existing regular file with overwrite=true must fail
+        // without first deleting the destination regular file.
+        #[cfg(unix)]
+        {
+            let dir_to_file = move_local_path(
+                &target_dir.to_string_lossy(),
+                &existing.to_string_lossy(),
+                true,
+            );
+            assert!(dir_to_file.is_err());
+            assert_eq!(
+                fs::read(&existing).unwrap(),
+                b"keep-me",
+                "failed rename must not destroy existing destination"
+            );
+        }
+
+        // Atomic overwrite of an existing regular file succeeds and replaces content.
+        let replacement = dir.path().join("new.txt");
+        fs::write(&replacement, b"updated").unwrap();
+        move_local_path(
+            &replacement.to_string_lossy(),
+            &existing.to_string_lossy(),
+            true,
+        )
+        .unwrap();
+        assert!(!replacement.exists());
+        assert_eq!(fs::read(&existing).unwrap(), b"updated");
     }
 }

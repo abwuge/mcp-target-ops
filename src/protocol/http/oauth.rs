@@ -20,10 +20,19 @@ use crate::{
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::sync::Arc;
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::{Arc, Mutex, OnceLock},
+    time::{Duration, Instant},
+};
 use tiny_http::{Method, Request};
 
 const MAX_OAUTH_BODY_BYTES: usize = 64 * 1024;
+const MAX_FAILED_AUTHORIZE_PER_WINDOW: usize = 12;
+const AUTHORIZE_FAILURE_WINDOW: Duration = Duration::from_secs(5 * 60);
+const MAX_TRACKED_AUTHORIZE_IPS: usize = 4096;
+
+static FAILED_AUTHORIZATIONS: OnceLock<Mutex<HashMap<String, VecDeque<Instant>>>> = OnceLock::new();
 
 pub(super) fn handle_request(
     state: Arc<AppState>,
@@ -204,7 +213,14 @@ fn handle_register(state: Arc<AppState>, mut request: Request) -> Result<()> {
         .register_client(registration.client_name, registration.redirect_uris)
     {
         Ok(client) => client,
-        Err(err) => return respond_oauth_error(request, 500, err),
+        Err(err) => {
+            let status = if err.error == "temporarily_unavailable" {
+                503
+            } else {
+                500
+            };
+            return respond_oauth_error(request, status, err);
+        }
     };
 
     respond_json_with_cache_headers(
@@ -310,27 +326,48 @@ fn handle_authorize(state: Arc<AppState>, mut request: Request, method: Method) 
             return redirect_authorize_error(request, &params, "access_denied");
         }
 
-        if !authorization_password_matches(
-            params.get("password").map(String::as_str),
-            expected_password,
-        ) {
+        let ip = request
+            .remote_addr()
+            .map(|addr| addr.ip().to_string())
+            .unwrap_or_else(|| "unknown".to_string());
+        if is_authorize_rate_limited(&ip) {
             return respond_authorization_html(
                 request,
-                401,
+                429,
                 oauth_page::render(
                     &state,
                     &params,
-                    Some("Incorrect authorization password. Please try again."),
+                    Some("Too many failed authorization attempts. Please try again later."),
                     FAVICON_PATH,
                     AUTHORIZE_PATH,
                 ),
                 redirect_uri,
             );
         }
+
+        if !authorization_password_matches(
+            params.get("password").map(String::as_str),
+            expected_password,
+        ) {
+            let limited = record_failed_authorize(&ip);
+            let message = if limited {
+                "Too many failed authorization attempts. Please try again later."
+            } else {
+                "Incorrect authorization password. Please try again."
+            };
+            return respond_authorization_html(
+                request,
+                if limited { 429 } else { 401 },
+                oauth_page::render(&state, &params, Some(message), FAVICON_PATH, AUTHORIZE_PATH),
+                redirect_uri,
+            );
+        }
+
+        clear_failed_authorize_attempts(&ip);
     } else if params.get("decision").map(String::as_str) == Some("deny") {
         return redirect_authorize_error(request, &params, "access_denied");
     }
-    let code = state.oauth.lock().unwrap().issue_authorization_code(
+    let code = match state.oauth.lock().unwrap().issue_authorization_code(
         AuthorizationCodeRequest {
             client_id: client_id.to_string(),
             redirect_uri: redirect_uri.to_string(),
@@ -340,7 +377,10 @@ fn handle_authorize(state: Arc<AppState>, mut request: Request, method: Method) 
             resource: resource.to_string(),
         },
         state.config.server.oauth_authorization_code_ttl_secs,
-    );
+    ) {
+        Ok(code) => code,
+        Err(err) => return redirect_authorize_error(request, &params, err.error),
+    };
 
     redirect_with_params(
         request,
@@ -565,6 +605,69 @@ fn redirect_authorize_error(request: Request, params: &Params, error: &str) -> R
 
 fn authorization_password_matches(submitted: Option<&str>, expected: &str) -> bool {
     submitted.is_some_and(|candidate| constant_time_eq(candidate.as_bytes(), expected.as_bytes()))
+}
+
+fn failed_authorizations() -> &'static Mutex<HashMap<String, VecDeque<Instant>>> {
+    FAILED_AUTHORIZATIONS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn prune_authorize_attempts(attempts: &mut HashMap<String, VecDeque<Instant>>, now: Instant) {
+    attempts.retain(|_, timestamps| {
+        while let Some(&oldest) = timestamps.front() {
+            if now.saturating_duration_since(oldest) >= AUTHORIZE_FAILURE_WINDOW {
+                timestamps.pop_front();
+            } else {
+                break;
+            }
+        }
+        !timestamps.is_empty()
+    });
+}
+
+fn is_authorize_rate_limited(ip: &str) -> bool {
+    let mut attempts = failed_authorizations().lock().unwrap();
+    is_authorize_rate_limited_at(&mut attempts, ip, Instant::now())
+}
+
+fn is_authorize_rate_limited_at(
+    attempts: &mut HashMap<String, VecDeque<Instant>>,
+    ip: &str,
+    now: Instant,
+) -> bool {
+    prune_authorize_attempts(attempts, now);
+    attempts
+        .get(ip)
+        .is_some_and(|timestamps| timestamps.len() >= MAX_FAILED_AUTHORIZE_PER_WINDOW)
+}
+
+fn record_failed_authorize(ip: &str) -> bool {
+    let mut attempts = failed_authorizations().lock().unwrap();
+    record_failed_authorize_at(&mut attempts, ip, Instant::now(), MAX_TRACKED_AUTHORIZE_IPS)
+}
+
+fn record_failed_authorize_at(
+    attempts: &mut HashMap<String, VecDeque<Instant>>,
+    ip: &str,
+    now: Instant,
+    max_tracked_ips: usize,
+) -> bool {
+    prune_authorize_attempts(attempts, now);
+    if !attempts.contains_key(ip) && attempts.len() >= max_tracked_ips {
+        if let Some(evict_ip) = attempts
+            .iter()
+            .min_by_key(|(_, timestamps)| timestamps.back().copied())
+            .map(|(tracked_ip, _)| tracked_ip.clone())
+        {
+            attempts.remove(&evict_ip);
+        }
+    }
+    let entry = attempts.entry(ip.to_string()).or_default();
+    entry.push_back(now);
+    entry.len() >= MAX_FAILED_AUTHORIZE_PER_WINDOW
+}
+
+fn clear_failed_authorize_attempts(ip: &str) {
+    failed_authorizations().lock().unwrap().remove(ip);
 }
 
 fn oauth_body_too_large_error(limit: usize) -> OAuthError {
@@ -838,6 +941,10 @@ mod tests {
         use tempfile::tempdir;
         use tiny_http::{Method, Server};
 
+        let _test_lock = authorize_http_test_lock();
+        let _guard = FailedAuthorizeGuard(&["127.0.0.1"]);
+        super::clear_failed_authorize_attempts("127.0.0.1");
+
         let temp = tempdir().expect("temporary directory");
         let mut config = Config::default();
         config.server.oauth_enabled = true;
@@ -1007,5 +1114,223 @@ mod tests {
             "expected authorization code redirect without password, got: {no_pw_resp}"
         );
         no_pw_worker.join().expect("no-pw server thread finished");
+    }
+
+    fn authorize_http_test_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+        LOCK.get_or_init(|| std::sync::Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    struct FailedAuthorizeGuard(&'static [&'static str]);
+    impl Drop for FailedAuthorizeGuard {
+        fn drop(&mut self) {
+            for ip in self.0 {
+                super::clear_failed_authorize_attempts(ip);
+            }
+        }
+    }
+
+    #[test]
+    fn authorize_rate_limit_sliding_window_isolates_ips_and_bounds_table() {
+        use super::{
+            is_authorize_rate_limited_at, record_failed_authorize_at, AUTHORIZE_FAILURE_WINDOW,
+            MAX_FAILED_AUTHORIZE_PER_WINDOW,
+        };
+        use std::{
+            collections::{HashMap, VecDeque},
+            time::{Duration, Instant},
+        };
+
+        let mut attempts: HashMap<String, VecDeque<Instant>> = HashMap::new();
+        let start = Instant::now();
+
+        for i in 0..(MAX_FAILED_AUTHORIZE_PER_WINDOW - 1) {
+            assert!(
+                !record_failed_authorize_at(
+                    &mut attempts,
+                    "192.0.2.1",
+                    start + Duration::from_secs(i as u64),
+                    100
+                ),
+                "attempt {i} should not reach threshold yet"
+            );
+            assert!(!is_authorize_rate_limited_at(
+                &mut attempts,
+                "192.0.2.1",
+                start + Duration::from_secs(i as u64)
+            ));
+        }
+
+        // Reaching the threshold triggers rate limiting for 192.0.2.1 only.
+        assert!(record_failed_authorize_at(
+            &mut attempts,
+            "192.0.2.1",
+            start + Duration::from_secs(20),
+            100
+        ));
+        assert!(is_authorize_rate_limited_at(
+            &mut attempts,
+            "192.0.2.1",
+            start + Duration::from_secs(20)
+        ));
+        assert!(!is_authorize_rate_limited_at(
+            &mut attempts,
+            "192.0.2.2",
+            start + Duration::from_secs(20)
+        ));
+
+        // Sliding window: once the earliest failure ages out, the IP drops below threshold.
+        assert!(!is_authorize_rate_limited_at(
+            &mut attempts,
+            "192.0.2.1",
+            start + AUTHORIZE_FAILURE_WINDOW
+        ));
+
+        // Tracking table enforces max_tracked_ips by evicting the oldest active entry.
+        let mut bounded: HashMap<String, VecDeque<Instant>> = HashMap::new();
+        record_failed_authorize_at(&mut bounded, "198.51.100.1", start, 2);
+        record_failed_authorize_at(
+            &mut bounded,
+            "198.51.100.2",
+            start + Duration::from_secs(1),
+            2,
+        );
+        record_failed_authorize_at(
+            &mut bounded,
+            "198.51.100.3",
+            start + Duration::from_secs(2),
+            2,
+        );
+        assert_eq!(bounded.len(), 2);
+        assert!(!bounded.contains_key("198.51.100.1"));
+        assert!(bounded.contains_key("198.51.100.2"));
+        assert!(bounded.contains_key("198.51.100.3"));
+    }
+
+    #[test]
+    fn authorize_post_rate_limit_blocks_valid_password_and_clears_on_success() {
+        use super::{
+            clear_failed_authorize_attempts, failed_authorizations, handle_request,
+            is_authorize_rate_limited, record_failed_authorize, MAX_FAILED_AUTHORIZE_PER_WINDOW,
+        };
+        use crate::{
+            core::{config::Config, state::AppState},
+            protocol::http::{form::percent_encode, AUTHORIZE_PATH},
+        };
+        use std::{
+            io::{Read, Write},
+            net::TcpStream,
+            sync::Arc,
+            thread,
+        };
+        use tempfile::tempdir;
+        use tiny_http::{Method, Server};
+
+        let _test_lock = authorize_http_test_lock();
+        let _guard = FailedAuthorizeGuard(&["127.0.0.1", "203.0.113.9"]);
+        clear_failed_authorize_attempts("127.0.0.1");
+        clear_failed_authorize_attempts("203.0.113.9");
+
+        let temp = tempdir().expect("temporary directory");
+        let mut config = Config::default();
+        config.server.oauth_enabled = true;
+        config.server.oauth_authorization_password = Some("s3cr3t-oauth-pass".to_string());
+        config.server.runtime_dir = temp.path().join("runtime");
+        config.server.oauth_state_file = None;
+        config.activity.enabled = false;
+        let state = Arc::new(AppState::new(config).expect("state initializes"));
+
+        let server = Server::http("127.0.0.1:0").expect("bind ephemeral port");
+        let addr = server.server_addr().to_ip().expect("tcp address");
+        // 1 wrong + 1 valid (clears failures) + MAX_FAILED wrong + 1 valid (blocked with 429)
+        let total_requests = 2 + MAX_FAILED_AUTHORIZE_PER_WINDOW + 1;
+        let server_state = Arc::clone(&state);
+        let worker = thread::spawn(move || {
+            for _ in 0..total_requests {
+                let request = server.recv().expect("incoming request");
+                handle_request(
+                    Arc::clone(&server_state),
+                    request,
+                    Method::Post,
+                    AUTHORIZE_PATH.to_string(),
+                )
+                .expect("handler responds");
+            }
+        });
+
+        let redirect_uri = "http://127.0.0.1:43123/cb";
+        let base_params = format!(
+            "client_id=test-client&response_type=code&code_challenge=abc123&code_challenge_method=S256&state=xyz&redirect_uri={}",
+            percent_encode(redirect_uri)
+        );
+        let post_authorize = |password: &str| -> String {
+            let body = format!("{base_params}&password={password}");
+            let mut stream = TcpStream::connect(addr).expect("connect to oauth test server");
+            let req = format!(
+                "POST {AUTHORIZE_PATH} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(req.as_bytes()).expect("write request");
+            stream.flush().expect("flush request");
+            let mut response = String::new();
+            stream.read_to_string(&mut response).expect("read response");
+            response
+        };
+
+        // Block an unrelated IP first; 127.0.0.1 must remain unaffected.
+        for _ in 0..MAX_FAILED_AUTHORIZE_PER_WINDOW {
+            record_failed_authorize("203.0.113.9");
+        }
+        assert!(is_authorize_rate_limited("203.0.113.9"));
+
+        let first_wrong = post_authorize("wrong-pass");
+        assert!(
+            first_wrong.starts_with("HTTP/1.1 401"),
+            "expected 401, got: {first_wrong}"
+        );
+
+        let ok_resp = post_authorize("s3cr3t-oauth-pass");
+        assert!(
+            ok_resp.starts_with("HTTP/1.1 302")
+                && ok_resp.contains("Location: http://127.0.0.1:43123/cb?code="),
+            "expected 302 with code, got: {ok_resp}"
+        );
+        assert!(!failed_authorizations()
+            .lock()
+            .unwrap()
+            .contains_key("127.0.0.1"));
+        assert!(is_authorize_rate_limited("203.0.113.9"));
+
+        for attempt in 1..=MAX_FAILED_AUTHORIZE_PER_WINDOW {
+            let resp = post_authorize("wrong-pass");
+            let expected = if attempt < MAX_FAILED_AUTHORIZE_PER_WINDOW {
+                "HTTP/1.1 401"
+            } else {
+                "HTTP/1.1 429"
+            };
+            assert!(
+                resp.starts_with(expected),
+                "attempt {attempt}: expected {expected}, got: {resp}"
+            );
+        }
+
+        // Once rate-limited, even the correct password must be rejected with 429 and no code redirect.
+        let blocked_valid = post_authorize("s3cr3t-oauth-pass");
+        assert!(
+            blocked_valid.starts_with("HTTP/1.1 429"),
+            "expected 429 for rate-limited correct password, got: {blocked_valid}"
+        );
+        assert!(
+            blocked_valid.contains("Too many failed authorization attempts"),
+            "expected rate limit message in body, got: {blocked_valid}"
+        );
+        assert!(
+            !blocked_valid.contains("Location:"),
+            "must not issue authorization code when rate-limited: {blocked_valid}"
+        );
+
+        worker.join().expect("server thread finished cleanly");
     }
 }

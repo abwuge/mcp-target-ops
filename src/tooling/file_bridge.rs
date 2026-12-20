@@ -13,7 +13,12 @@ use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use reqwest::{blocking::Client, redirect::Policy, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{io::Read, path::Path, time::Duration};
+use std::{
+    io::Read,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs},
+    path::Path,
+    time::Duration,
+};
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct FileImportRequest {
@@ -104,6 +109,9 @@ pub fn import(state: &AppState, req: FileImportRequest) -> Result<FileImportResp
         req.max_bytes,
         state.config.runtime.file_transfer_default_max_bytes,
     )?;
+    let (target, source) = state.resolve_target(req.target.as_deref())?;
+    let config = state.get_target_config(&target)?;
+    policy::check_file(&target, config, &req.path, FileAccess::Write, source)?;
     let descriptor = import_descriptor(&req.file)?;
     let timeout_ms = req
         .timeout_ms
@@ -312,14 +320,16 @@ fn import_descriptor(file: &Value) -> Result<ImportDescriptor> {
 }
 
 fn download_bytes(url: &str, limit: usize, timeout_ms: u64) -> Result<Vec<u8>> {
-    let parsed = Url::parse(url).map_err(|err| Error::Tool(format!("invalid file URL: {err}")))?;
-    if parsed.scheme() != "https" {
-        return Err(Error::Tool("file download URL must use https".to_string()));
-    }
+    let parsed = validate_download_url(url)?;
+    let pinned_dns = resolve_public_download_addrs(&parsed)?;
 
-    let client = Client::builder()
+    let mut builder = Client::builder()
         .redirect(Policy::none())
-        .timeout(Duration::from_millis(timeout_ms))
+        .timeout(Duration::from_millis(timeout_ms));
+    if let Some((host, addrs)) = pinned_dns {
+        builder = builder.resolve_to_addrs(&host, &addrs);
+    }
+    let client = builder
         .build()
         .map_err(|err| Error::Tool(format!("build file download client: {err}")))?;
     let mut response = client
@@ -353,6 +363,132 @@ fn download_bytes(url: &str, limit: usize, timeout_ms: u64) -> Result<Vec<u8>> {
         )));
     }
     Ok(bytes)
+}
+
+fn validate_download_url(url: &str) -> Result<Url> {
+    let parsed = Url::parse(url).map_err(|err| Error::Tool(format!("invalid file URL: {err}")))?;
+    if parsed.scheme() != "https" {
+        return Err(Error::Tool("file download URL must use https".to_string()));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(Error::Tool(
+            "file download URL must not contain credentials".to_string(),
+        ));
+    }
+    let host = parsed
+        .host_str()
+        .filter(|host| !host.is_empty())
+        .ok_or_else(|| Error::Tool("file download URL must include a host".to_string()))?;
+    if let Some(ip) = parse_host_ip(host) {
+        if !is_public_ip(ip) {
+            return Err(Error::Tool(format!(
+                "file download URL targets non-public IP address {ip}"
+            )));
+        }
+    } else {
+        let normalized = host.trim_end_matches('.').to_ascii_lowercase();
+        if normalized == "localhost" || normalized.ends_with(".localhost") {
+            return Err(Error::Tool(format!(
+                "file download URL targets non-public host {host}"
+            )));
+        }
+    }
+    Ok(parsed)
+}
+
+fn resolve_public_download_addrs(parsed: &Url) -> Result<Option<(String, Vec<SocketAddr>)>> {
+    let host = parsed
+        .host_str()
+        .filter(|host| !host.is_empty())
+        .ok_or_else(|| Error::Tool("file download URL must include a host".to_string()))?;
+    if let Some(ip) = parse_host_ip(host) {
+        if !is_public_ip(ip) {
+            return Err(Error::Tool(format!(
+                "file download URL targets non-public IP address {ip}"
+            )));
+        }
+        return Ok(None);
+    }
+
+    let port = parsed
+        .port_or_known_default()
+        .ok_or_else(|| Error::Tool("file download URL has no known port".to_string()))?;
+    let resolved: Vec<SocketAddr> = (host, port)
+        .to_socket_addrs()
+        .map_err(|err| Error::Tool(format!("resolve file download host {host}: {err}")))?
+        .collect();
+    if resolved.is_empty() {
+        return Err(Error::Tool(format!(
+            "file download host {host} resolved to no addresses"
+        )));
+    }
+    for addr in &resolved {
+        if !is_public_ip(addr.ip()) {
+            return Err(Error::Tool(format!(
+                "file download host {host} resolved to non-public address {}",
+                addr.ip()
+            )));
+        }
+    }
+    Ok(Some((host.to_string(), resolved)))
+}
+
+fn parse_host_ip(host: &str) -> Option<IpAddr> {
+    let trimmed = host
+        .strip_prefix('[')
+        .and_then(|value| value.strip_suffix(']'))
+        .unwrap_or(host);
+    trimmed.parse::<IpAddr>().ok()
+}
+
+fn is_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_public_ipv4(v4),
+        IpAddr::V6(v6) => is_public_ipv6(v6),
+    }
+}
+
+fn is_public_ipv4(ip: Ipv4Addr) -> bool {
+    let [a, b, c, _] = ip.octets();
+    let is_non_public = a == 0 // 0.0.0.0/8 unspecified / "this network"
+        || a == 10 // 10.0.0.0/8 private
+        || (a == 100 && (b & 0b1100_0000) == 64) // 100.64.0.0/10 CGNAT
+        || a == 127 // 127.0.0.0/8 loopback
+        || (a == 169 && b == 254) // 169.254.0.0/16 link-local / cloud metadata
+        || (a == 172 && (16..=31).contains(&b)) // 172.16.0.0/12 private
+        || (a == 192 && b == 0 && c == 0) // 192.0.0.0/24 IETF protocol assignments
+        || (a == 192 && b == 0 && c == 2) // 192.0.2.0/24 TEST-NET-1 documentation
+        || (a == 192 && b == 88 && c == 99) // 192.88.99.0/24 deprecated 6to4 relay
+        || (a == 192 && b == 168) // 192.168.0.0/16 private
+        || (a == 198 && matches!(b, 18 | 19)) // 198.18.0.0/15 benchmarking
+        || (a == 198 && b == 51 && c == 100) // 198.51.100.0/24 TEST-NET-2 documentation
+        || (a == 203 && b == 0 && c == 113) // 203.0.113.0/24 TEST-NET-3 documentation
+        || a >= 224; // 224.0.0.0/4 multicast, 240.0.0.0/4 reserved, 255.255.255.255 broadcast
+    !is_non_public
+}
+
+fn is_public_ipv6(ip: Ipv6Addr) -> bool {
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return is_public_ipv4(v4);
+    }
+
+    let segments = ip.segments();
+    // Only IANA Global Unicast (2000::/3) is globally routable; everything outside it
+    // (unspecified ::, loopback ::1, IPv4-compatible ::/96, NAT64 64:ff9b::/96, discard 100::/64,
+    // ULA fc00::/7, link-local fe80::/10, site-local fec0::/10, multicast ff00::/8, reserved)
+    // is rejected.
+    if (segments[0] & 0xe000) != 0x2000 {
+        return false;
+    }
+
+    let is_special_global = (segments[0] == 0x2001 && segments[1] == 0x0000) // 2001::/32 Teredo
+        || (segments[0] == 0x2001 && segments[1] == 0x0002 && segments[2] == 0x0000) // 2001:2::/48 benchmarking
+        || (segments[0] == 0x2001 && (segments[1] & 0xfff0) == 0x0010) // 2001:10::/28 ORCHID
+        || (segments[0] == 0x2001 && (segments[1] & 0xfff0) == 0x0020) // 2001:20::/28 ORCHIDv2
+        || (segments[0] == 0x2001 && segments[1] == 0x0db8) // 2001:db8::/32 documentation
+        || segments[0] == 0x2002 // 2002::/16 deprecated 6to4
+        || (segments[0] == 0x3fff && (segments[1] & 0xf000) == 0); // 3fff::/20 documentation
+    !is_special_global
 }
 
 fn read_local_connector_file(state: &AppState, path: &str, limit: usize) -> Result<Vec<u8>> {
@@ -458,5 +594,190 @@ mod tests {
         assert!(validate_mime_type("text/plain\r\nX-Evil: 1").is_err());
         assert!(validate_mime_type(" text/plain").is_err());
         assert!(validate_mime_type("not-a-media-type").is_err());
+    }
+
+    #[test]
+    fn classifies_public_and_non_public_ips() {
+        for public in [
+            "1.1.1.1",
+            "8.8.8.8",
+            "93.184.216.34",
+            "100.63.255.255",
+            "100.128.0.0",
+            "172.15.255.255",
+            "172.32.0.0",
+            "192.167.255.255",
+            "198.17.255.255",
+            "198.20.0.0",
+            "223.255.255.255",
+            "2606:2800:220:1:248:1893:25c8:1946",
+            "2606:4700:4700::1111",
+            "2001:4860:4860::8888",
+            "::ffff:93.184.216.34",
+        ] {
+            let ip: IpAddr = public.parse().unwrap();
+            assert!(is_public_ip(ip), "expected {public} to be public");
+        }
+
+        for non_public in [
+            "0.0.0.0",
+            "0.1.2.3",
+            "10.0.0.1",
+            "100.64.0.1",
+            "100.127.255.254",
+            "127.0.0.1",
+            "127.255.255.254",
+            "169.254.169.254",
+            "172.16.0.1",
+            "172.31.255.254",
+            "192.0.0.1",
+            "192.0.2.1",
+            "192.88.99.1",
+            "192.168.1.1",
+            "198.18.0.1",
+            "198.19.255.254",
+            "198.51.100.1",
+            "203.0.113.1",
+            "224.0.0.1",
+            "239.255.255.255",
+            "240.0.0.1",
+            "255.255.255.255",
+            "::",
+            "::1",
+            "fc00::1",
+            "fd12:3456:789a::1",
+            "fe80::1",
+            "fec0::1",
+            "ff02::1",
+            "100::1",
+            "64:ff9b::127.0.0.1",
+            "2001:db8::1",
+            "2001:2::1",
+            "2001::1",
+            "2001:10::1",
+            "2001:20::1",
+            "2002:7f00:1::1",
+            "3fff::1",
+            "::ffff:127.0.0.1",
+            "::ffff:10.0.0.1",
+            "::ffff:169.254.169.254",
+            "::ffff:100.64.0.1",
+            "::ffff:192.168.1.1",
+            "::127.0.0.1",
+            "::10.0.0.1",
+            "::169.254.169.254",
+        ] {
+            let ip: IpAddr = non_public.parse().unwrap();
+            assert!(!is_public_ip(ip), "expected {non_public} to be non-public");
+        }
+    }
+
+    #[test]
+    fn validates_download_urls_against_ssrf_and_credentials() {
+        assert!(validate_download_url("https://example.com/file.bin").is_ok());
+        assert!(validate_download_url("https://93.184.216.34/file.bin").is_ok());
+        assert!(validate_download_url("https://[2606:2800:220:1:248:1893:25c8:1946]/f").is_ok());
+
+        for bad in [
+            "http://example.com/file.bin",
+            "https://user:pass@example.com/file.bin",
+            "https://user@example.com/file.bin",
+            "https://:pass@example.com/file.bin",
+            "https://localhost/secret",
+            "https://sub.localhost./secret",
+            "https://127.0.0.1/secret",
+            "https://0x7f000001/secret",
+            "https://2130706433/secret",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://10.0.0.5/internal",
+            "https://100.64.0.1/cgnat",
+            "https://[::1]/secret",
+            "https://[::ffff:127.0.0.1]/secret",
+            "https://[::ffff:169.254.169.254]/secret",
+            "https://[::127.0.0.1]/secret",
+            "https://[fe80::1]/secret",
+            "https://[fc00::1]/secret",
+        ] {
+            assert!(
+                validate_download_url(bad).is_err(),
+                "expected download URL to be rejected: {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn import_checks_write_policy_before_fetching_source() {
+        use crate::core::config::{Config, LocalTargetConfig, PolicyConfig, TargetConfig};
+        use tempfile::tempdir;
+
+        let temp = tempdir().unwrap();
+        let allowed_dir = temp.path().join("allowed");
+        let forbidden_dir = temp.path().join("forbidden");
+        std::fs::create_dir_all(&allowed_dir).unwrap();
+        std::fs::create_dir_all(&forbidden_dir).unwrap();
+
+        let mut config = Config::default();
+        config.server.runtime_dir = temp.path().join("runtime");
+        config.server.oauth_state_file = None;
+        config.activity.enabled = false;
+        let policy = PolicyConfig {
+            allow_file_write: true,
+            allow_file_read: true,
+            allowed_roots: vec![allowed_dir.to_string_lossy().to_string()],
+            ..Default::default()
+        };
+        config.targets.insert(
+            "local".to_string(),
+            TargetConfig::Local(LocalTargetConfig {
+                enabled: true,
+                shell: None,
+                policy,
+            }),
+        );
+        let state = AppState::new(config).unwrap();
+
+        // 1. Policy-denied destination with an invalid/non-https URL must fail with Policy,
+        // proving write policy is checked before URL parsing/downloading.
+        let url_err = import(
+            &state,
+            FileImportRequest {
+                target: Some("local".to_string()),
+                path: forbidden_dir.join("out.txt").to_string_lossy().to_string(),
+                file: json!({ "download_url": "http://127.0.0.1/should-not-fetch" }),
+                expected_revision: None,
+                overwrite: true,
+                mode: None,
+                timeout_ms: None,
+                max_bytes: None,
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(url_err, Error::Policy(_)),
+            "expected Policy error before URL fetch, got: {url_err:?}"
+        );
+
+        // 2. Policy-denied destination with a nonexistent local connector file must also fail
+        // with Policy rather than reading the local source.
+        let local_err = import(
+            &state,
+            FileImportRequest {
+                target: Some("local".to_string()),
+                path: forbidden_dir.join("out2.txt").to_string_lossy().to_string(),
+                file: json!({
+                    "local_path": allowed_dir.join("missing-source.txt").to_string_lossy().to_string()
+                }),
+                expected_revision: None,
+                overwrite: true,
+                mode: None,
+                timeout_ms: None,
+                max_bytes: None,
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(local_err, Error::Policy(_)),
+            "expected Policy error before local read, got: {local_err:?}"
+        );
     }
 }

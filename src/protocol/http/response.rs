@@ -151,7 +151,7 @@ pub(super) fn respond_icon(request: Request) -> Result<()> {
     request.respond(response).map_err(Error::Io)
 }
 
-pub(super) fn respond_download(request: Request, download: DownloadFile) -> Result<()> {
+fn download_response(download: DownloadFile) -> Response<std::fs::File> {
     let encoded_name = percent_encode(&download.file_name);
     let fallback_name = ascii_filename(&download.file_name);
     let disposition = format!(
@@ -164,12 +164,22 @@ pub(super) fn respond_download(request: Request, download: DownloadFile) -> Resu
     let mut response = Response::from_file(download.file).with_status_code(StatusCode(200));
     response.add_header(header("Content-Type", &mime_type));
     response.add_header(header("Content-Disposition", &disposition));
+    response.add_header(header(
+        "Content-Security-Policy",
+        "default-src 'none'; sandbox",
+    ));
     response.add_header(header("Cache-Control", "private, no-store"));
     response.add_header(header("Pragma", "no-cache"));
     response.add_header(header("X-Content-Type-Options", "nosniff"));
     response.add_header(header("X-Content-SHA256", &sha256));
     add_common_headers(&mut response);
-    request.respond(response).map_err(Error::Io)
+    response
+}
+
+pub(super) fn respond_download(request: Request, download: DownloadFile) -> Result<()> {
+    request
+        .respond(download_response(download))
+        .map_err(Error::Io)
 }
 
 fn ascii_filename(file_name: &str) -> String {
@@ -312,6 +322,42 @@ mod tests {
         assert_eq!(ascii_filename("报告.zip"), "__.zip");
         assert_eq!(ascii_filename("a\r\nb.zip"), "a__b.zip");
         assert_eq!(ascii_filename("\n\r"), "__");
+    }
+
+    #[test]
+    fn download_response_sets_sandbox_csp_header() {
+        use super::{download_response, DownloadFile};
+        use std::io::Write;
+        use tempfile::NamedTempFile;
+
+        let mut tmp = NamedTempFile::new().expect("temp file");
+        tmp.write_all(b"<svg onload=alert(1)></svg>")
+            .expect("write payload");
+        let file = tmp.reopen().expect("reopen temp file");
+        let response = download_response(DownloadFile {
+            file,
+            file_name: "poc.svg".to_string(),
+            mime_type: "image/svg+xml".to_string(),
+            sha256: "deadbeef".to_string(),
+        });
+
+        let csp = response
+            .headers()
+            .iter()
+            .find(|header| header.field.equiv("Content-Security-Policy"))
+            .expect("Content-Security-Policy header present")
+            .value
+            .as_str();
+        assert_eq!(csp, "default-src 'none'; sandbox");
+
+        let nosniff = response
+            .headers()
+            .iter()
+            .find(|header| header.field.equiv("X-Content-Type-Options"))
+            .expect("X-Content-Type-Options header present")
+            .value
+            .as_str();
+        assert_eq!(nosniff, "nosniff");
     }
 
     #[test]
