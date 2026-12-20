@@ -219,6 +219,9 @@ impl JobRegistry {
         completion_key: Option<&str>,
         threshold: Duration,
     ) -> Result<AdaptiveExecOutput> {
+        if threshold.is_zero() {
+            self.ensure_capacity()?;
+        }
         let (resolved_target, session) =
             self.create_session(state, &req, SessionTimeoutPolicy::DefaultBefore(threshold))?;
         if session.wait_for_eof(Some(threshold)) {
@@ -245,7 +248,7 @@ impl JobRegistry {
                 order,
                 delivered: false,
             },
-        );
+        )?;
         Ok(AdaptiveExecOutput::Backgrounded {
             resolved_target,
             job_id,
@@ -264,6 +267,7 @@ impl JobRegistry {
         req: ExecStartRequest,
         caller_key: &str,
     ) -> Result<ExecStartResponse> {
+        self.ensure_capacity()?;
         let (resolved_target, session) =
             self.create_session(state, &req, SessionTimeoutPolicy::ExplicitOnly)?;
         let order = JOB_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -277,7 +281,7 @@ impl JobRegistry {
                 order,
                 delivered: false,
             },
-        );
+        )?;
         Ok(ExecStartResponse {
             resolved_target,
             job_id: id,
@@ -536,23 +540,56 @@ impl JobRegistry {
         Ok(())
     }
 
-    fn insert(&self, id: String, entry: JobEntry) {
-        let mut sessions = self.sessions.lock().unwrap();
-        if sessions.len() >= self.runtime.max_retained_jobs {
+    fn evict_finished_locked(sessions: &mut HashMap<String, JobEntry>, limit: usize) {
+        if sessions.len() >= limit {
             sessions
                 .retain(|_, entry| !entry.session.status_snapshot().finished || !entry.delivered);
         }
-        if sessions.len() >= self.runtime.max_retained_jobs {
-            if let Some(id) = sessions
+        while sessions.len() >= limit {
+            let Some(evict_id) = sessions
                 .iter()
                 .filter(|(_, entry)| entry.session.status_snapshot().finished)
                 .min_by_key(|(_, entry)| (if entry.delivered { 0_u8 } else { 1_u8 }, entry.order))
                 .map(|(id, _)| id.clone())
-            {
-                sessions.remove(&id);
-            }
+            else {
+                break;
+            };
+            sessions.remove(&evict_id);
         }
-        sessions.insert(id, entry);
+    }
+
+    fn ensure_capacity(&self) -> Result<()> {
+        let limit = self.runtime.max_retained_jobs.max(1);
+        let mut sessions = self.sessions.lock().unwrap();
+        Self::evict_finished_locked(&mut sessions, limit);
+        if sessions.len() >= limit {
+            return Err(Error::Tool(
+                "active job limit reached; finish or cancel existing jobs".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn insert(&self, id: String, entry: JobEntry) -> Result<()> {
+        let limit = self.runtime.max_retained_jobs.max(1);
+        let rejected = {
+            let mut sessions = self.sessions.lock().unwrap();
+            Self::evict_finished_locked(&mut sessions, limit);
+            if sessions.len() >= limit {
+                Some(entry.session)
+            } else {
+                sessions.insert(id, entry);
+                None
+            }
+        };
+        if let Some(session) = rejected {
+            session.cancel();
+            let _ = session.wait_for_eof(Some(Duration::from_millis(500)));
+            return Err(Error::Tool(
+                "active job limit reached; finish or cancel existing jobs".into(),
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -1012,5 +1049,256 @@ mod tests {
             .jobs
             .take_completed_for_caller("caller-a", "caller-a")
             .is_empty());
+    }
+
+    #[test]
+    fn rejects_new_jobs_when_active_running_jobs_reach_limit() {
+        let temp = tempdir().unwrap();
+        let path = temp.keep();
+        let mut config = Config::default();
+        config.runtime.max_retained_jobs = 2;
+        if let Some(TargetConfig::Local(local)) = config.targets.get_mut("local") {
+            local.enabled = true;
+            local.policy.allow_exec = true;
+        }
+        config.server.default_target = Some("local".to_string());
+        config.server.oauth_state_file = None;
+        config.server.runtime_dir = path.join("runtime");
+        config.activity.enabled = false;
+        let state = AppState::new(config).unwrap();
+
+        let job1 = state
+            .jobs
+            .start_for_caller(
+                &state,
+                ExecStartRequest {
+                    target: Some("local".into()),
+                    command: "sleep 5".into(),
+                    cwd: None,
+                    timeout_ms: Some(10_000),
+                    max_output_bytes: None,
+                    secret_env: BTreeMap::new(),
+                },
+                "caller-a",
+            )
+            .unwrap();
+        let job2 = state
+            .jobs
+            .start_for_caller(
+                &state,
+                ExecStartRequest {
+                    target: Some("local".into()),
+                    command: "sleep 5".into(),
+                    cwd: None,
+                    timeout_ms: Some(10_000),
+                    max_output_bytes: None,
+                    secret_env: BTreeMap::new(),
+                },
+                "caller-a",
+            )
+            .unwrap();
+
+        // Direct background start must reject when active running jobs hit the cap.
+        let start_err = state
+            .jobs
+            .start_for_caller(
+                &state,
+                ExecStartRequest {
+                    target: Some("local".into()),
+                    command: "sleep 5".into(),
+                    cwd: None,
+                    timeout_ms: Some(10_000),
+                    max_output_bytes: None,
+                    secret_env: BTreeMap::new(),
+                },
+                "caller-a",
+            )
+            .unwrap_err();
+        assert!(start_err.to_string().contains("active job limit reached"));
+
+        // Adaptive exec that needs backgrounding must also be rejected and cleaned up,
+        // while fast commands finishing within threshold still complete foreground.
+        let fast = state
+            .jobs
+            .run_adaptive_with_threshold(
+                &state,
+                ExecStartRequest {
+                    target: Some("local".into()),
+                    command: "printf fast".into(),
+                    cwd: None,
+                    timeout_ms: Some(1000),
+                    max_output_bytes: None,
+                    secret_env: BTreeMap::new(),
+                },
+                "caller-a",
+                None,
+                Duration::from_millis(500),
+            )
+            .unwrap();
+        match fast {
+            AdaptiveExecOutput::Completed(out) => assert_eq!(out.stdout, b"fast"),
+            AdaptiveExecOutput::Backgrounded { .. } => panic!("fast command should complete"),
+        }
+
+        let marker = path.join("should-not-finish");
+        let adaptive_err = state
+            .jobs
+            .run_adaptive_with_threshold(
+                &state,
+                ExecStartRequest {
+                    target: Some("local".into()),
+                    command: format!("sleep 0.2; printf done > '{}'", marker.display()),
+                    cwd: None,
+                    timeout_ms: Some(5000),
+                    max_output_bytes: None,
+                    secret_env: BTreeMap::new(),
+                },
+                "caller-a",
+                None,
+                Duration::from_millis(15),
+            )
+            .unwrap_err();
+        assert!(adaptive_err
+            .to_string()
+            .contains("active job limit reached"));
+        assert_eq!(state.jobs.ids_for_caller("caller-a").len(), 2);
+
+        // Wait past the rejected command's sleep to confirm it was cancelled rather than leaked.
+        std::thread::sleep(Duration::from_millis(250));
+        assert!(
+            !marker.exists(),
+            "rejected backgrounded command should have been cancelled"
+        );
+
+        // Once an active job is cancelled and finishes, a new job can evict it and succeed.
+        state
+            .jobs
+            .cancel_for_caller(
+                JobCancelRequest {
+                    job_id: job1.job_id.clone(),
+                },
+                "caller-a",
+            )
+            .unwrap();
+        state
+            .jobs
+            .wait_for_caller(
+                JobWaitRequest {
+                    job_id: job1.job_id,
+                    wait_timeout_ms: Some(2000),
+                    stdout_since_seq: None,
+                    stderr_since_seq: None,
+                    max_bytes: None,
+                },
+                "caller-a",
+            )
+            .unwrap();
+
+        let job3 = state
+            .jobs
+            .start_for_caller(
+                &state,
+                ExecStartRequest {
+                    target: Some("local".into()),
+                    command: "printf recovered".into(),
+                    cwd: None,
+                    timeout_ms: Some(2000),
+                    max_output_bytes: None,
+                    secret_env: BTreeMap::new(),
+                },
+                "caller-a",
+            )
+            .unwrap();
+        let waited3 = state
+            .jobs
+            .wait_for_caller(
+                JobWaitRequest {
+                    job_id: job3.job_id,
+                    wait_timeout_ms: Some(2000),
+                    stdout_since_seq: None,
+                    stderr_since_seq: None,
+                    max_bytes: None,
+                },
+                "caller-a",
+            )
+            .unwrap();
+        assert_eq!(waited3.output.stdout, "recovered");
+
+        state
+            .jobs
+            .cancel_for_caller(
+                JobCancelRequest {
+                    job_id: job2.job_id.clone(),
+                },
+                "caller-a",
+            )
+            .unwrap();
+        let _ = state.jobs.wait_for_caller(
+            JobWaitRequest {
+                job_id: job2.job_id,
+                wait_timeout_ms: Some(2000),
+                stdout_since_seq: None,
+                stderr_since_seq: None,
+                max_bytes: None,
+            },
+            "caller-a",
+        );
+    }
+
+    #[test]
+    fn job_output_paginates_multiple_chunks_without_skipping() {
+        let state = test_state();
+        let started = state
+            .jobs
+            .start_for_caller(
+                &state,
+                ExecStartRequest {
+                    target: Some("local".into()),
+                    command: "printf aaa; sleep 0.03; printf bbb; sleep 0.03; printf ccc".into(),
+                    cwd: None,
+                    timeout_ms: Some(5000),
+                    max_output_bytes: None,
+                    secret_env: BTreeMap::new(),
+                },
+                "caller-a",
+            )
+            .unwrap();
+        while state
+            .jobs
+            .poll_for_caller(
+                JobPollRequest {
+                    job_id: started.job_id.clone(),
+                },
+                "caller-a",
+            )
+            .unwrap()
+            .status
+            == "running"
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let mut combined = String::new();
+        let mut since_seq = 0;
+        for _ in 0..10 {
+            let page = state
+                .jobs
+                .output_for_caller(
+                    JobOutputRequest {
+                        job_id: started.job_id.clone(),
+                        stdout_since_seq: Some(since_seq),
+                        stderr_since_seq: None,
+                        max_bytes: Some(4),
+                    },
+                    "caller-a",
+                )
+                .unwrap();
+            combined.push_str(&page.stdout);
+            since_seq = page.stdout_next_seq;
+            if !page.stdout_truncated {
+                break;
+            }
+        }
+        assert_eq!(combined, "aaabbbccc");
     }
 }

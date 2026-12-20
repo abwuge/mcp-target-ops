@@ -97,26 +97,26 @@ pub fn call_tool_with_context(
             &state,
             parse::<FileTransferRequest>(args)?,
         )?)?),
-        "terminal_open" => Ok(serde_json::to_value(
+        "terminal_open" => Ok(serde_json::to_value(state.terminals.open_for_caller(
+            &state,
+            parse::<TerminalOpenRequest>(args)?,
+            caller_key,
+        )?)?),
+        "terminal_send" => Ok(serde_json::to_value(
             state
                 .terminals
-                .open(&state, parse::<TerminalOpenRequest>(args)?)?,
+                .send_for_caller(parse::<TerminalSendRequest>(args)?, caller_key)?,
         )?),
-        "terminal_send" => Ok(serde_json::to_value(state.terminals.send(parse::<
-            TerminalSendRequest,
-        >(
-            args
-        )?)?)?),
-        "terminal_read" => Ok(serde_json::to_value(state.terminals.read(parse::<
-            TerminalReadRequest,
-        >(
-            args
-        )?)?)?),
-        "terminal_close" => Ok(serde_json::to_value(state.terminals.close(parse::<
-            TerminalCloseRequest,
-        >(
-            args
-        )?)?)?),
+        "terminal_read" => Ok(serde_json::to_value(
+            state
+                .terminals
+                .read_for_caller(parse::<TerminalReadRequest>(args)?, caller_key)?,
+        )?),
+        "terminal_close" => Ok(serde_json::to_value(
+            state
+                .terminals
+                .close_for_caller(parse::<TerminalCloseRequest>(args)?, caller_key)?,
+        )?),
         other => Err(Error::Tool(format!("unknown tool: {other}"))),
     }
 }
@@ -148,13 +148,15 @@ fn server_info(state: &AppState, owner_key: &str) -> Value {
     let mut job_ids = state.jobs.ids_for_caller(owner_key);
     job_ids.extend(state.batches.ids_for_caller(owner_key));
     job_ids.sort();
+    let mut terminal_ids = state.terminals.ids_for_caller(owner_key);
+    terminal_ids.sort();
     json!({
         "name": state.config.server.name.clone(),
         "version": state.config.server.version.clone(),
         "active_target": active_target,
         "ssh_session_ids": state.ssh_sessions.ids(),
         "ssh_master_ids": state.ssh_sessions.master_ids(),
-        "terminal_ids": state.terminals.ids(),
+        "terminal_ids": terminal_ids,
         "job_ids": job_ids,
         "downstream_mcp_servers": mcp_client::list_servers(state)
             .into_iter()
@@ -242,5 +244,118 @@ fn target_disconnect(state: &AppState, req: TargetRequest) -> Result<Value> {
         _ => Err(Error::Target(format!(
             "target {target} has mismatched config"
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::config::{Config, LocalTargetConfig, PolicyConfig, TargetConfig};
+
+    #[cfg(unix)]
+    #[test]
+    fn server_info_and_terminal_tools_isolate_callers() {
+        let mut config = Config::default();
+        config.targets.insert(
+            "local".to_string(),
+            TargetConfig::Local(LocalTargetConfig {
+                enabled: true,
+                shell: Some("sh".to_string()),
+                policy: PolicyConfig {
+                    allow_terminal: true,
+                    allowed_roots: vec!["/tmp".to_string()],
+                    ..PolicyConfig::default()
+                },
+            }),
+        );
+        config.activity.enabled = false;
+        config.server.oauth_state_file = None;
+        let state = Arc::new(AppState::new(config).unwrap());
+
+        let open_a1 = call_tool_with_context(
+            Arc::clone(&state),
+            "terminal_open",
+            json!({ "target": "local", "cwd": "/tmp", "shell": "sh" }),
+            "caller-a",
+            None,
+        )
+        .unwrap();
+        let open_a2 = call_tool_with_context(
+            Arc::clone(&state),
+            "terminal_open",
+            json!({ "target": "local", "cwd": "/tmp", "shell": "sh" }),
+            "caller-a",
+            None,
+        )
+        .unwrap();
+        let open_b = call_tool_with_context(
+            Arc::clone(&state),
+            "terminal_open",
+            json!({ "target": "local", "cwd": "/tmp", "shell": "sh" }),
+            "caller-b",
+            None,
+        )
+        .unwrap();
+
+        let id_a1 = open_a1["terminal_id"].as_str().unwrap().to_string();
+        let id_a2 = open_a2["terminal_id"].as_str().unwrap().to_string();
+        let id_b = open_b["terminal_id"].as_str().unwrap().to_string();
+
+        let info_a = call_tool_with_context(
+            Arc::clone(&state),
+            "server_info",
+            json!({}),
+            "caller-a",
+            None,
+        )
+        .unwrap();
+        let mut expected_a = vec![id_a1.clone(), id_a2.clone()];
+        expected_a.sort();
+        let actual_a = info_a["terminal_ids"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect::<Vec<_>>();
+        assert_eq!(actual_a, expected_a);
+
+        let info_b = call_tool_with_context(
+            Arc::clone(&state),
+            "server_info",
+            json!({}),
+            "caller-b",
+            None,
+        )
+        .unwrap();
+        assert_eq!(info_b["terminal_ids"], json!([id_b]));
+
+        // Cross-caller access through dispatch fails with not found.
+        let expected_err = format!("terminal {id_a1} not found");
+        for (tool, args) in [
+            (
+                "terminal_send",
+                json!({ "terminal_id": id_a1, "input": "echo hi\n" }),
+            ),
+            ("terminal_read", json!({ "terminal_id": id_a1 })),
+            ("terminal_close", json!({ "terminal_id": id_a1 })),
+        ] {
+            let err = call_tool_with_context(Arc::clone(&state), tool, args, "caller-b", None)
+                .unwrap_err();
+            assert!(
+                err.to_string().contains(&expected_err),
+                "tool {tool} error {err} did not contain {expected_err}"
+            );
+        }
+
+        for (id, caller) in [(id_a1, "caller-a"), (id_a2, "caller-a"), (id_b, "caller-b")] {
+            call_tool_with_context(
+                Arc::clone(&state),
+                "terminal_close",
+                json!({ "terminal_id": id }),
+                caller,
+                None,
+            )
+            .unwrap();
+        }
     }
 }
