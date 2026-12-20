@@ -71,6 +71,18 @@ pub(super) fn handle(
                 false,
             );
         }
+        let ip = request
+            .remote_addr()
+            .map(|addr| addr.ip().to_string())
+            .unwrap_or_else(|| "unknown".to_string());
+        if is_rate_limited(&ip) {
+            return login_page(
+                request,
+                &state.config.server.name,
+                Some("尝试次数过多，请稍后重试。"),
+                429,
+            );
+        }
         let params = form::parse_urlencoded(std::str::from_utf8(&body).unwrap_or_default());
         let submitted = params
             .ok()
@@ -78,10 +90,6 @@ pub(super) fn handle(
         let right_password = submitted
             .as_deref()
             .is_some_and(|candidate| constant_time_eq(candidate.as_bytes(), password.as_bytes()));
-        let ip = request
-            .remote_addr()
-            .map(|addr| addr.ip().to_string())
-            .unwrap_or_else(|| "unknown".to_string());
         if !right_password {
             let limited = record_failed_attempt(&ip);
             return login_page(
@@ -298,13 +306,36 @@ fn failed_logins() -> &'static Mutex<HashMap<String, (Instant, usize)>> {
     FAILED_LOGINS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+fn is_rate_limited(ip: &str) -> bool {
+    let mut attempts = failed_logins().lock().unwrap();
+    is_rate_limited_at(&mut attempts, ip, Instant::now())
+}
+
+fn is_rate_limited_at(
+    attempts: &mut HashMap<String, (Instant, usize)>,
+    ip: &str,
+    now: Instant,
+) -> bool {
+    attempts.retain(|_, (start, _)| now.saturating_duration_since(*start) < FAILURE_WINDOW);
+    attempts
+        .get(ip)
+        .is_some_and(|(_, count)| *count >= MAX_FAILED_PER_WINDOW)
+}
+
 fn record_failed_attempt(ip: &str) -> bool {
     let mut attempts = failed_logins().lock().unwrap();
-    let now = Instant::now();
-    attempts.retain(|_, (start, _)| now.duration_since(*start) < FAILURE_WINDOW);
+    record_failed_attempt_at(&mut attempts, ip, Instant::now())
+}
+
+fn record_failed_attempt_at(
+    attempts: &mut HashMap<String, (Instant, usize)>,
+    ip: &str,
+    now: Instant,
+) -> bool {
+    attempts.retain(|_, (start, _)| now.saturating_duration_since(*start) < FAILURE_WINDOW);
     let entry = attempts.entry(ip.to_string()).or_insert((now, 0));
     entry.1 += 1;
-    entry.1 > MAX_FAILED_PER_WINDOW
+    entry.1 >= MAX_FAILED_PER_WINDOW
 }
 
 fn clear_failed_attempts(ip: &str) {
@@ -471,5 +502,164 @@ mod tests {
         assert!(cookie.contains("Path=/dashboard"));
         assert!(!cookie.contains("Domain="));
         assert!(cookie_header("", &config).contains("Max-Age=0"));
+    }
+
+    #[test]
+    fn login_rate_limit_blocks_after_threshold_isolates_ips_and_expires() {
+        let mut attempts = HashMap::new();
+        let start = Instant::now();
+
+        for i in 1..MAX_FAILED_PER_WINDOW {
+            assert!(
+                !record_failed_attempt_at(&mut attempts, "192.0.2.1", start),
+                "attempt {i} should not be rate limited yet"
+            );
+            assert!(!is_rate_limited_at(&mut attempts, "192.0.2.1", start));
+        }
+
+        assert!(record_failed_attempt_at(&mut attempts, "192.0.2.1", start));
+        assert!(is_rate_limited_at(&mut attempts, "192.0.2.1", start));
+        // Different IP is completely unaffected.
+        assert!(!is_rate_limited_at(&mut attempts, "192.0.2.2", start));
+
+        // Window expiry clears the blocked IP automatically.
+        let after_window = start + FAILURE_WINDOW;
+        assert!(!is_rate_limited_at(
+            &mut attempts,
+            "192.0.2.1",
+            after_window
+        ));
+        assert!(attempts.is_empty());
+    }
+
+    #[test]
+    fn dashboard_login_rate_limit_blocks_correct_password_and_clears_on_success() {
+        use std::{
+            io::{Read, Write},
+            net::TcpStream,
+            thread,
+        };
+        use tempfile::tempdir;
+        use tiny_http::Server;
+
+        struct FailedLoginGuard(&'static [&'static str]);
+        impl Drop for FailedLoginGuard {
+            fn drop(&mut self) {
+                for ip in self.0 {
+                    clear_failed_attempts(ip);
+                }
+            }
+        }
+
+        let _guard = FailedLoginGuard(&["127.0.0.1", "198.51.100.10"]);
+        clear_failed_attempts("127.0.0.1");
+        clear_failed_attempts("198.51.100.10");
+
+        let temp = tempdir().expect("temporary directory");
+        let mut config = Config::default();
+        config.server.runtime_dir = temp.path().join("runtime");
+        config.server.oauth_state_file = None;
+        config.activity.enabled = true;
+        config.activity.database_path = temp.path().join("activity/calls.sqlite3");
+        config.activity.dashboard_password = Some("correct-dashboard-pass".into());
+        let state = Arc::new(AppState::new(config).expect("state initializes"));
+
+        let server = Server::http("127.0.0.1:0").expect("bind ephemeral port");
+        let addr = server.server_addr().to_ip().expect("tcp address");
+        // Total requests:
+        // 1 wrong + 1 right (proves success clears count & ignores other blocked IP)
+        // + MAX_FAILED_PER_WINDOW wrong + 1 right (proves 429 blocks even right password)
+        let total_requests = 2 + MAX_FAILED_PER_WINDOW + 1;
+
+        let server_state = Arc::clone(&state);
+        let worker = thread::spawn(move || {
+            for _ in 0..total_requests {
+                let request = server.recv().expect("incoming request");
+                handle(
+                    Arc::clone(&server_state),
+                    request,
+                    Method::Post,
+                    "/dashboard/login",
+                )
+                .expect("dashboard handler responds");
+            }
+        });
+
+        let post_login = |password: &str| -> String {
+            let body = format!("password={password}");
+            let mut stream = TcpStream::connect(addr).expect("connect to dashboard test server");
+            let req = format!(
+                "POST /dashboard/login HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(req.as_bytes()).expect("write request");
+            stream.flush().expect("flush request");
+            let mut response = String::new();
+            stream.read_to_string(&mut response).expect("read response");
+            response
+        };
+
+        // Block an unrelated IP first and ensure 127.0.0.1 is unaffected.
+        for _ in 0..MAX_FAILED_PER_WINDOW {
+            record_failed_attempt("198.51.100.10");
+        }
+        assert!(is_rate_limited("198.51.100.10"));
+
+        let first_wrong = post_login("wrong-pass");
+        assert!(
+            first_wrong.starts_with("HTTP/1.1 401"),
+            "expected 401, got: {first_wrong}"
+        );
+        assert!(!first_wrong.to_ascii_lowercase().contains("set-cookie:"));
+
+        let valid_login = post_login("correct-dashboard-pass");
+        assert!(
+            valid_login.starts_with("HTTP/1.1 303"),
+            "expected 303, got: {valid_login}"
+        );
+        assert!(
+            valid_login
+                .to_ascii_lowercase()
+                .contains("set-cookie: target_ops_dashboard="),
+            "expected session cookie, got: {valid_login}"
+        );
+        // Successful login cleared 127.0.0.1 failures while leaving the other IP limited.
+        assert!(!failed_logins().lock().unwrap().contains_key("127.0.0.1"));
+        assert!(is_rate_limited("198.51.100.10"));
+
+        // Exhaust the failure threshold for 127.0.0.1.
+        for attempt in 1..=MAX_FAILED_PER_WINDOW {
+            let resp = post_login("wrong-pass");
+            let expected_status = if attempt < MAX_FAILED_PER_WINDOW {
+                "HTTP/1.1 401"
+            } else {
+                "HTTP/1.1 429"
+            };
+            assert!(
+                resp.starts_with(expected_status),
+                "attempt {attempt}: expected {expected_status}, got: {resp}"
+            );
+            assert!(
+                !resp.to_ascii_lowercase().contains("set-cookie:"),
+                "attempt {attempt}: unexpected Set-Cookie in {resp}"
+            );
+        }
+
+        // Once rate-limited, even the correct password must be rejected with 429 and no Set-Cookie.
+        let blocked_valid = post_login("correct-dashboard-pass");
+        assert!(
+            blocked_valid.starts_with("HTTP/1.1 429"),
+            "expected 429 for rate-limited correct password, got: {blocked_valid}"
+        );
+        assert!(
+            blocked_valid.contains("尝试次数过多"),
+            "expected rate limit message in body, got: {blocked_valid}"
+        );
+        assert!(
+            !blocked_valid.to_ascii_lowercase().contains("set-cookie:"),
+            "must not issue Set-Cookie when rate-limited: {blocked_valid}"
+        );
+
+        worker.join().expect("server thread completes cleanly");
     }
 }

@@ -296,22 +296,20 @@ fn handle_authorize(state: Arc<AppState>, mut request: Request, method: Method) 
         Err(err) => return redirect_authorize_error(request, &params, err.error),
     };
 
-    if params.get("decision").map(String::as_str) == Some("deny") {
-        return redirect_authorize_error(request, &params, "access_denied");
-    }
-
-    if state.config.server.oauth_authorization_password.is_some()
-        && !params.contains_key("password")
-    {
-        return respond_authorization_html(
-            request,
-            200,
-            oauth_page::render(&state, &params, None, FAVICON_PATH, AUTHORIZE_PATH),
-            redirect_uri,
-        );
-    }
-
     if let Some(expected_password) = state.config.server.oauth_authorization_password.as_deref() {
+        if method != Method::Post {
+            return respond_authorization_html(
+                request,
+                200,
+                oauth_page::render(&state, &params, None, FAVICON_PATH, AUTHORIZE_PATH),
+                redirect_uri,
+            );
+        }
+
+        if params.get("decision").map(String::as_str) == Some("deny") {
+            return redirect_authorize_error(request, &params, "access_denied");
+        }
+
         if !authorization_password_matches(
             params.get("password").map(String::as_str),
             expected_password,
@@ -329,6 +327,8 @@ fn handle_authorize(state: Arc<AppState>, mut request: Request, method: Method) 
                 redirect_uri,
             );
         }
+    } else if params.get("decision").map(String::as_str) == Some("deny") {
+        return redirect_authorize_error(request, &params, "access_denied");
     }
     let code = state.oauth.lock().unwrap().issue_authorization_code(
         AuthorizationCodeRequest {
@@ -485,19 +485,49 @@ fn requested_scopes(
 }
 
 fn client_redirect_allowed(state: &AppState, client_id: &str, redirect_uri: &str) -> bool {
+    if !redirect_uri_allowed(redirect_uri) {
+        return false;
+    }
+
     let oauth = state.oauth.lock().unwrap();
     if oauth.has_client(client_id) {
         return oauth.client_allows_redirect(client_id, redirect_uri);
     }
 
-    redirect_uri_allowed(redirect_uri)
+    true
 }
 
 fn redirect_uri_allowed(uri: &str) -> bool {
-    uri.starts_with("https://")
-        || uri.starts_with("http://localhost:")
-        || uri.starts_with("http://127.0.0.1:")
-        || uri.starts_with("http://[::1]:")
+    if uri.is_empty() || !uri.bytes().all(|byte| (0x21..=0x7e).contains(&byte)) {
+        return false;
+    }
+    let Some((_, rest)) = uri.split_once("://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') || authority.contains('\\') {
+        return false;
+    }
+
+    let Ok(parsed) = reqwest::Url::parse(uri) else {
+        return false;
+    };
+    if !parsed.username().is_empty() || parsed.password().is_some() || parsed.fragment().is_some() {
+        return false;
+    }
+
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    if host.is_empty() {
+        return false;
+    }
+
+    match parsed.scheme() {
+        "https" => true,
+        "http" => matches!(host, "localhost" | "127.0.0.1" | "[::1]"),
+        _ => false,
+    }
 }
 
 fn redirect_authorize_error(request: Request, params: &Params, error: &str) -> Result<()> {
@@ -560,13 +590,50 @@ mod tests {
 
     #[test]
     fn redirect_uri_policy_allows_https_and_loopback() {
-        assert!(redirect_uri_allowed(
-            "https://chatgpt.com/connector/oauth/abc"
-        ));
-        assert!(redirect_uri_allowed("http://localhost:3000/callback"));
-        assert!(redirect_uri_allowed("http://127.0.0.1:3000/callback"));
-        assert!(redirect_uri_allowed("http://[::1]:3000/callback"));
-        assert!(!redirect_uri_allowed("http://example.com/callback"));
+        for allowed in [
+            "https://chatgpt.com/connector/oauth/abc",
+            "https://example.com/cb?foo=bar",
+            "https://example.com/@user/cb",
+            "http://localhost/callback",
+            "http://localhost:3000/callback",
+            "http://127.0.0.1/callback",
+            "http://127.0.0.1:3000/callback",
+            "http://[::1]/callback",
+            "http://[::1]:3000/callback",
+        ] {
+            assert!(
+                redirect_uri_allowed(allowed),
+                "expected redirect_uri to be allowed: {allowed:?}"
+            );
+        }
+
+        for rejected in [
+            "",
+            "http://example.com/callback",
+            "http://localhost.evil.com/cb",
+            "http://localhost:@evil.com/cb",
+            "http://127.0.0.1:@evil.com/cb",
+            "http://[::1]:@evil.com/cb",
+            "https://user:pass@example.com/cb",
+            "https://@example.com/cb",
+            "http://localhost\\@evil.com/cb",
+            "https://",
+            "https:///path",
+            "https:example.com/cb",
+            "https://example.com/cb#frag",
+            "https://example.com/cb#",
+            "https://example.com/cb\r\nX-Injected: 1",
+            "https://example.com/cb\nfoo",
+            "https://example.com/cb\tfoo",
+            "https://example.com/cb with space",
+            "https://example.com/回调",
+            "javascript:alert(1)",
+        ] {
+            assert!(
+                !redirect_uri_allowed(rejected),
+                "expected redirect_uri to be rejected: {rejected:?}"
+            );
+        }
     }
 
     #[test]
@@ -673,5 +740,272 @@ mod tests {
         }
 
         worker.join().expect("server thread finished");
+    }
+
+    #[test]
+    fn oauth_authorize_rejects_malicious_redirect_uris_without_panicking() {
+        use super::handle_request;
+        use crate::{
+            core::{config::Config, state::AppState},
+            protocol::http::{form::percent_encode, AUTHORIZE_PATH},
+        };
+        use std::{
+            io::{Read, Write},
+            net::TcpStream,
+            sync::Arc,
+            thread,
+        };
+        use tempfile::tempdir;
+        use tiny_http::{Method, Server};
+
+        let temp = tempdir().expect("temporary directory");
+        let mut config = Config::default();
+        config.server.oauth_enabled = true;
+        config.server.runtime_dir = temp.path().join("runtime");
+        config.server.oauth_state_file = None;
+        config.activity.enabled = false;
+        let state = Arc::new(AppState::new(config).expect("state initializes"));
+
+        let bad_uris = [
+            "http://localhost:@evil.com/cb",
+            "http://127.0.0.1:@evil.com/cb",
+            "http://example.com/cb",
+            "https://",
+            "https://example.com/cb#frag",
+            "https://example.com/cb\r\nX-Injected: 1",
+            "https://example.com/cb with space",
+            "https://example.com/回调",
+        ];
+
+        let server = Server::http("127.0.0.1:0").expect("bind ephemeral port");
+        let addr = server.server_addr().to_ip().expect("tcp address");
+        let server_state = Arc::clone(&state);
+        let expected_count = bad_uris.len();
+
+        let worker = thread::spawn(move || {
+            for _ in 0..expected_count {
+                let request = server.recv().expect("incoming request");
+                handle_request(
+                    Arc::clone(&server_state),
+                    request,
+                    Method::Get,
+                    AUTHORIZE_PATH.to_string(),
+                )
+                .expect("handler responds without panicking");
+            }
+        });
+
+        for uri in bad_uris {
+            let mut stream = TcpStream::connect(addr).expect("connect to test server");
+            let query = format!(
+                "client_id=test-client&response_type=code&code_challenge=abc123&code_challenge_method=S256&redirect_uri={}",
+                percent_encode(uri)
+            );
+            let req = format!(
+                "GET {AUTHORIZE_PATH}?{query} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+            );
+            stream.write_all(req.as_bytes()).expect("write request");
+            stream.flush().expect("flush request");
+
+            let mut response = String::new();
+            stream.read_to_string(&mut response).expect("read response");
+            assert!(
+                response.starts_with("HTTP/1.1 400"),
+                "expected 400 for malicious redirect_uri {uri:?}, got: {response}"
+            );
+            assert!(
+                !response.to_ascii_lowercase().contains("\r\nlocation:"),
+                "must not redirect for malicious redirect_uri {uri:?}: {response}"
+            );
+        }
+
+        worker.join().expect("server thread finished cleanly");
+    }
+
+    #[test]
+    fn oauth_authorize_requires_post_for_password_submission() {
+        use super::handle_request;
+        use crate::{
+            core::{config::Config, state::AppState},
+            protocol::http::{form::percent_encode, AUTHORIZE_PATH},
+        };
+        use std::{
+            io::{Read, Write},
+            net::TcpStream,
+            sync::Arc,
+            thread,
+        };
+        use tempfile::tempdir;
+        use tiny_http::{Method, Server};
+
+        let temp = tempdir().expect("temporary directory");
+        let mut config = Config::default();
+        config.server.oauth_enabled = true;
+        config.server.oauth_authorization_password = Some("s3cr3t-oauth-pass".to_string());
+        config.server.runtime_dir = temp.path().join("runtime");
+        config.server.oauth_state_file = None;
+        config.activity.enabled = false;
+        let state = Arc::new(AppState::new(config).expect("state initializes"));
+
+        let server = Server::http("127.0.0.1:0").expect("bind ephemeral port");
+        let addr = server.server_addr().to_ip().expect("tcp address");
+        let server_state = Arc::clone(&state);
+
+        let worker = thread::spawn(move || {
+            for expected_method in [
+                Method::Get,
+                Method::Get,
+                Method::Post,
+                Method::Post,
+                Method::Post,
+            ] {
+                let request = server.recv().expect("incoming request");
+                assert_eq!(request.method(), &expected_method);
+                handle_request(
+                    Arc::clone(&server_state),
+                    request,
+                    expected_method,
+                    AUTHORIZE_PATH.to_string(),
+                )
+                .expect("handler responds");
+            }
+        });
+
+        let redirect_uri = "http://127.0.0.1:43123/cb";
+        let base_params = format!(
+            "client_id=test-client&response_type=code&code_challenge=abc123&code_challenge_method=S256&state=xyz&redirect_uri={}",
+            percent_encode(redirect_uri)
+        );
+
+        let send_raw = |raw: String| -> String {
+            let mut stream = TcpStream::connect(addr).expect("connect to test server");
+            stream.write_all(raw.as_bytes()).expect("write request");
+            stream.flush().expect("flush request");
+            let mut response = String::new();
+            stream.read_to_string(&mut response).expect("read response");
+            response
+        };
+
+        // 1. GET with correct password in query must render 200 consent page, NOT issue code or echo password.
+        let get_with_password = send_raw(format!(
+            "GET {AUTHORIZE_PATH}?{base_params}&password=s3cr3t-oauth-pass HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+        ));
+        assert!(
+            get_with_password.starts_with("HTTP/1.1 200"),
+            "expected 200 consent page for GET with password, got: {get_with_password}"
+        );
+        assert!(
+            !get_with_password
+                .to_ascii_lowercase()
+                .contains("\r\nlocation:"),
+            "GET with password must not redirect: {get_with_password}"
+        );
+        assert!(
+            get_with_password.contains("<form method=\"post\""),
+            "expected POST consent form: {get_with_password}"
+        );
+        assert!(
+            !get_with_password.contains("s3cr3t-oauth-pass"),
+            "consent page must not echo query password into HTML: {get_with_password}"
+        );
+
+        // 2. GET with decision=deny must also render 200 consent page when password is configured.
+        let get_with_deny = send_raw(format!(
+            "GET {AUTHORIZE_PATH}?{base_params}&decision=deny HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+        ));
+        assert!(
+            get_with_deny.starts_with("HTTP/1.1 200"),
+            "expected 200 consent page for GET with decision=deny, got: {get_with_deny}"
+        );
+
+        // 3. POST with wrong password returns 401.
+        let wrong_body = format!("{base_params}&password=wrong-pass");
+        let post_wrong = send_raw(format!(
+            "POST {AUTHORIZE_PATH} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{wrong_body}",
+            wrong_body.len()
+        ));
+        assert!(
+            post_wrong.starts_with("HTTP/1.1 401"),
+            "expected 401 for POST with wrong password, got: {post_wrong}"
+        );
+        assert!(
+            post_wrong.contains("Incorrect authorization password"),
+            "expected error alert in 401 body, got: {post_wrong}"
+        );
+
+        // 4. POST with decision=deny redirects with access_denied.
+        let deny_body = format!("{base_params}&decision=deny");
+        let post_deny = send_raw(format!(
+            "POST {AUTHORIZE_PATH} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{deny_body}",
+            deny_body.len()
+        ));
+        assert!(
+            post_deny.starts_with("HTTP/1.1 302"),
+            "expected 302 for POST deny, got: {post_deny}"
+        );
+        assert!(
+            post_deny.contains("Location: http://127.0.0.1:43123/cb?error=access_denied&state=xyz"),
+            "expected access_denied redirect, got: {post_deny}"
+        );
+
+        // 5. POST with correct password returns 302 with authorization code.
+        let ok_body = format!("{base_params}&password=s3cr3t-oauth-pass");
+        let post_ok = send_raw(format!(
+            "POST {AUTHORIZE_PATH} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ok_body}",
+            ok_body.len()
+        ));
+        assert!(
+            post_ok.starts_with("HTTP/1.1 302"),
+            "expected 302 for POST with valid password, got: {post_ok}"
+        );
+        assert!(
+            post_ok.contains("Location: http://127.0.0.1:43123/cb?code=")
+                && post_ok.contains("&state=xyz"),
+            "expected authorization code redirect, got: {post_ok}"
+        );
+
+        worker.join().expect("server thread finished cleanly");
+
+        // 6. Without oauth_authorization_password configured, GET preserves existing 302 behavior.
+        let mut no_pw_config = Config::default();
+        no_pw_config.server.oauth_enabled = true;
+        no_pw_config.server.oauth_authorization_password = None;
+        no_pw_config.server.runtime_dir = temp.path().join("runtime-nopw");
+        no_pw_config.server.oauth_state_file = None;
+        no_pw_config.activity.enabled = false;
+        let no_pw_state = Arc::new(AppState::new(no_pw_config).expect("state initializes"));
+
+        let no_pw_server = Server::http("127.0.0.1:0").expect("bind ephemeral port");
+        let no_pw_addr = no_pw_server.server_addr().to_ip().expect("tcp address");
+        let no_pw_worker = thread::spawn(move || {
+            let request = no_pw_server.recv().expect("incoming request");
+            handle_request(
+                no_pw_state,
+                request,
+                Method::Get,
+                AUTHORIZE_PATH.to_string(),
+            )
+            .expect("handler responds");
+        });
+
+        let mut stream = TcpStream::connect(no_pw_addr).expect("connect to test server");
+        let req = format!(
+            "GET {AUTHORIZE_PATH}?{base_params} HTTP/1.1\r\nHost: {no_pw_addr}\r\nConnection: close\r\n\r\n"
+        );
+        stream.write_all(req.as_bytes()).expect("write request");
+        stream.flush().expect("flush request");
+        let mut no_pw_resp = String::new();
+        stream
+            .read_to_string(&mut no_pw_resp)
+            .expect("read response");
+        assert!(
+            no_pw_resp.starts_with("HTTP/1.1 302"),
+            "expected 302 when no authorization password is configured, got: {no_pw_resp}"
+        );
+        assert!(
+            no_pw_resp.contains("Location: http://127.0.0.1:43123/cb?code="),
+            "expected authorization code redirect without password, got: {no_pw_resp}"
+        );
+        no_pw_worker.join().expect("no-pw server thread finished");
     }
 }

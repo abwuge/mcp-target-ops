@@ -53,14 +53,23 @@ pub(super) fn respond_unauthorized(state: &AppState, request: Request) -> Result
 
     if state.config.server.oauth_enabled {
         let base_url = public_base_url(state, &request);
-        response.add_header(header(
-            "WWW-Authenticate",
-            &format!(
-                "Bearer resource_metadata={}, scope={}, error=\"invalid_token\", error_description=\"OAuth access token required\"",
-                quote_header_value(&endpoint(&base_url, PROTECTED_RESOURCE_METADATA_PATH)),
-                quote_header_value(&state.config.server.oauth_scopes.join(" "))
-            ),
-        ));
+        let auth_value = format!(
+            "Bearer resource_metadata={}, scope={}, error=\"invalid_token\", error_description=\"OAuth access token required\"",
+            quote_header_value(&endpoint(&base_url, PROTECTED_RESOURCE_METADATA_PATH)),
+            quote_header_value(&state.config.server.oauth_scopes.join(" "))
+        );
+        let auth_header = if is_safe_header_value(&auth_value) {
+            Header::from_bytes("WWW-Authenticate", auth_value.as_bytes()).ok()
+        } else {
+            None
+        }
+        .unwrap_or_else(|| {
+            header(
+                "WWW-Authenticate",
+                r#"Bearer error="invalid_token", error_description="OAuth access token required""#,
+            )
+        });
+        response.add_header(auth_header);
     } else {
         response.add_header(header(
             "WWW-Authenticate",
@@ -227,8 +236,23 @@ pub(super) fn redirect_with_params(
         location.push_str(&percent_encode(value));
     }
 
+    let location_header =
+        if !location.is_empty() && location.bytes().all(|byte| (0x21..=0x7e).contains(&byte)) {
+            Header::from_bytes("Location", location.as_bytes()).ok()
+        } else {
+            None
+        };
+    let Some(location_header) = location_header else {
+        return respond_html(
+            request,
+            400,
+            "<!doctype html><title>Invalid redirect_uri</title><h1>Invalid redirect_uri</h1>"
+                .to_string(),
+        );
+    };
+
     let mut response = Response::empty(StatusCode(302));
-    response.add_header(header("Location", &location));
+    response.add_header(location_header);
     response.add_header(header("Cache-Control", "no-store"));
     response.add_header(header("Pragma", "no-cache"));
     response.add_header(header("Referrer-Policy", "no-referrer"));
@@ -242,6 +266,10 @@ fn add_common_headers<R: Read>(response: &mut Response<R>) {
         "Access-Control-Expose-Headers",
         "Mcp-Session-Id, WWW-Authenticate",
     ));
+}
+
+fn is_safe_header_value(value: &str) -> bool {
+    value.bytes().all(|byte| matches!(byte, 0x20..=0x7e))
 }
 
 fn header(name: &str, value: &str) -> Header {
@@ -301,5 +329,45 @@ mod tests {
         let policy = html_csp(Some("https://example.com/path; form-action *"));
         assert!(policy.contains("form-action 'self' https://example.com;"));
         assert!(!policy.contains("form-action *"));
+    }
+
+    #[test]
+    fn redirect_with_params_rejects_unencodable_location_without_panicking() {
+        use super::redirect_with_params;
+        use std::{
+            io::{Read, Write},
+            net::TcpStream,
+            thread,
+        };
+        use tiny_http::Server;
+
+        let server = Server::http("127.0.0.1:0").expect("bind ephemeral port");
+        let addr = server.server_addr().to_ip().expect("tcp address");
+        let bad_uris = [
+            "https://example.com/cb\r\nX-Injected: 1",
+            "https://example.com/回调",
+        ];
+
+        let worker = thread::spawn(move || {
+            for uri in bad_uris {
+                let request = server.recv().expect("incoming request");
+                redirect_with_params(request, uri, vec![("code", "abc")]).expect("responds 400");
+            }
+        });
+
+        for _ in 0..bad_uris.len() {
+            let mut stream = TcpStream::connect(addr).expect("connect to test server");
+            let req = format!("GET / HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+            stream.write_all(req.as_bytes()).expect("write request");
+            stream.flush().expect("flush request");
+            let mut response = String::new();
+            stream.read_to_string(&mut response).expect("read response");
+            assert!(
+                response.starts_with("HTTP/1.1 400"),
+                "expected 400 for invalid Location, got: {response}"
+            );
+        }
+
+        worker.join().expect("server thread completes cleanly");
     }
 }

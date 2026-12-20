@@ -280,12 +280,11 @@ fn transfer_local_ssh(
         _ => {}
     }
 
-    let mut scp_args = ssh::scp_client_args(&state.ssh_sessions, remote_name, remote, timeout)?;
-    scp_args.push("-B".to_string());
-    scp_args.push("-q".to_string());
-    scp_args.push("-p".to_string());
-    scp_args.push(source);
-    scp_args.push(destination);
+    let scp_args = build_local_scp_args(
+        ssh::scp_client_args(&state.ssh_sessions, remote_name, remote, timeout)?,
+        source,
+        destination,
+    );
 
     let output = run_process("scp", &scp_args, timeout).map_err(Error::Io)?;
     if output.timed_out {
@@ -301,6 +300,20 @@ fn transfer_local_ssh(
     }
 
     Ok(("scp".to_string(), direction.to_string(), true))
+}
+
+fn build_local_scp_args(
+    mut client_args: Vec<String>,
+    source: String,
+    destination: String,
+) -> Vec<String> {
+    client_args.push("-B".to_string());
+    client_args.push("-q".to_string());
+    client_args.push("-p".to_string());
+    client_args.push("--".to_string());
+    client_args.push(source);
+    client_args.push(destination);
+    client_args
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -757,5 +770,45 @@ mod tests {
             timed_out: false,
         };
         assert!(rsync_is_unsupported(&output));
+    }
+
+    #[test]
+    fn local_scp_args_place_option_terminator_before_paths() {
+        let push_args = build_local_scp_args(
+            vec!["-P".to_string(), "2222".to_string()],
+            "-leading-dash-local.bin".to_string(),
+            "alice@example.com:/tmp/out.bin".to_string(),
+        );
+        assert_eq!(
+            push_args,
+            vec![
+                "-P",
+                "2222",
+                "-B",
+                "-q",
+                "-p",
+                "--",
+                "-leading-dash-local.bin",
+                "alice@example.com:/tmp/out.bin",
+            ]
+        );
+
+        let pull_args = build_local_scp_args(
+            Vec::new(),
+            "alice@example.com:-remote-dash.bin".to_string(),
+            "-local-dest.bin".to_string(),
+        );
+        let separator_idx = pull_args
+            .iter()
+            .position(|arg| arg == "--")
+            .expect("option terminator present");
+        assert_eq!(
+            &pull_args[separator_idx..],
+            &[
+                "--",
+                "alice@example.com:-remote-dash.bin",
+                "-local-dest.bin",
+            ]
+        );
     }
 }
