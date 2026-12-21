@@ -16,6 +16,11 @@ use std::os::unix::fs::PermissionsExt;
 
 const DEFAULT_MAX_CLIENTS: usize = 256;
 const DEFAULT_MAX_AUTHORIZATION_CODES: usize = 256;
+const DEFAULT_MAX_ACCESS_TOKENS: usize = 4096;
+const DEFAULT_MAX_REFRESH_TOKENS: usize = 4096;
+const DEFAULT_MAX_ACCESS_TOKENS_PER_GRANT: usize = 4;
+const DEFAULT_MAX_REFRESH_TOKENS_PER_GRANT: usize = 4;
+const TOKEN_HASH_PREFIX: &str = "sha256:";
 
 fn default_max_clients() -> usize {
     DEFAULT_MAX_CLIENTS
@@ -23,6 +28,22 @@ fn default_max_clients() -> usize {
 
 fn default_max_codes() -> usize {
     DEFAULT_MAX_AUTHORIZATION_CODES
+}
+
+fn default_max_tokens() -> usize {
+    DEFAULT_MAX_ACCESS_TOKENS
+}
+
+fn default_max_refresh_tokens() -> usize {
+    DEFAULT_MAX_REFRESH_TOKENS
+}
+
+fn default_max_tokens_per_grant() -> usize {
+    DEFAULT_MAX_ACCESS_TOKENS_PER_GRANT
+}
+
+fn default_max_refresh_tokens_per_grant() -> usize {
+    DEFAULT_MAX_REFRESH_TOKENS_PER_GRANT
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -41,6 +62,14 @@ pub struct OAuthState {
     max_clients: usize,
     #[serde(skip, default = "default_max_codes")]
     max_codes: usize,
+    #[serde(skip, default = "default_max_tokens")]
+    max_tokens: usize,
+    #[serde(skip, default = "default_max_refresh_tokens")]
+    max_refresh_tokens: usize,
+    #[serde(skip, default = "default_max_tokens_per_grant")]
+    max_tokens_per_grant: usize,
+    #[serde(skip, default = "default_max_refresh_tokens_per_grant")]
+    max_refresh_tokens_per_grant: usize,
     #[serde(skip)]
     next_registration_seq: u64,
 }
@@ -55,6 +84,10 @@ impl Default for OAuthState {
             state_file: None,
             max_clients: DEFAULT_MAX_CLIENTS,
             max_codes: DEFAULT_MAX_AUTHORIZATION_CODES,
+            max_tokens: DEFAULT_MAX_ACCESS_TOKENS,
+            max_refresh_tokens: DEFAULT_MAX_REFRESH_TOKENS,
+            max_tokens_per_grant: DEFAULT_MAX_ACCESS_TOKENS_PER_GRANT,
+            max_refresh_tokens_per_grant: DEFAULT_MAX_REFRESH_TOKENS_PER_GRANT,
             next_registration_seq: 0,
         }
     }
@@ -153,6 +186,9 @@ impl OAuthState {
         };
         state.state_file = Some(path);
         state.prune_expired(SystemTime::now());
+        if state.migrate_plaintext_tokens() {
+            state.persist()?;
+        }
         Ok(state)
     }
 
@@ -160,6 +196,56 @@ impl OAuthState {
     pub(crate) fn set_limits(&mut self, max_clients: usize, max_codes: usize) {
         self.max_clients = max_clients;
         self.max_codes = max_codes;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_token_limits(
+        &mut self,
+        max_tokens: usize,
+        max_refresh_tokens: usize,
+        max_tokens_per_grant: usize,
+        max_refresh_tokens_per_grant: usize,
+    ) {
+        self.max_tokens = max_tokens;
+        self.max_refresh_tokens = max_refresh_tokens;
+        self.max_tokens_per_grant = max_tokens_per_grant;
+        self.max_refresh_tokens_per_grant = max_refresh_tokens_per_grant;
+    }
+
+    fn migrate_plaintext_tokens(&mut self) -> bool {
+        let mut migrated = false;
+
+        if self.tokens.keys().any(|key| !is_token_storage_key(key)) {
+            let old_tokens = std::mem::take(&mut self.tokens);
+            for (key, token) in old_tokens {
+                let storage_key = if is_token_storage_key(&key) {
+                    key
+                } else {
+                    migrated = true;
+                    token_storage_key(&key)
+                };
+                self.tokens.insert(storage_key, token);
+            }
+        }
+
+        if self
+            .refresh_tokens
+            .keys()
+            .any(|key| !is_token_storage_key(key))
+        {
+            let old_refresh = std::mem::take(&mut self.refresh_tokens);
+            for (key, token) in old_refresh {
+                let storage_key = if is_token_storage_key(&key) {
+                    key
+                } else {
+                    migrated = true;
+                    token_storage_key(&key)
+                };
+                self.refresh_tokens.insert(storage_key, token);
+            }
+        }
+
+        migrated
     }
 
     pub fn register_client(
@@ -286,6 +372,19 @@ impl OAuthState {
         let now = SystemTime::now();
         self.prune_expired(now);
 
+        if !self.has_client(&request.client_id) {
+            return Err(OAuthError::new(
+                "unauthorized_client",
+                "client_id is not registered",
+            ));
+        }
+        if !self.client_allows_redirect(&request.client_id, &request.redirect_uri) {
+            return Err(OAuthError::new(
+                "invalid_request",
+                "redirect_uri is not registered for this client",
+            ));
+        }
+
         if self.codes.len() >= self.max_codes {
             return Err(OAuthError::new(
                 "temporarily_unavailable",
@@ -369,15 +468,27 @@ impl OAuthState {
             ));
         }
 
-        let response = self.issue_token_pair(
+        let grant_id = format!("grant_{}", random_url_token(24));
+        let (response, access_key, refresh_key) = match self.issue_token_pair(
             client_id.to_string(),
-            format!("grant_{}", random_url_token(24)),
-            code_record.scopes,
-            code_record.resource,
+            grant_id,
+            code_record.scopes.clone(),
+            code_record.resource.clone(),
             lifetimes,
             now,
-        );
-        self.persist_oauth()?;
+        ) {
+            Ok(issued) => issued,
+            Err(err) => {
+                self.codes.insert(code.to_string(), code_record);
+                return Err(err);
+            }
+        };
+        if let Err(err) = self.persist_oauth() {
+            self.tokens.remove(&access_key);
+            self.refresh_tokens.remove(&refresh_key);
+            self.codes.insert(code.to_string(), code_record);
+            return Err(err);
+        }
         Ok(response)
     }
 
@@ -392,7 +503,8 @@ impl OAuthState {
         let now = SystemTime::now();
         self.prune_expired(now);
 
-        let Some(record) = self.refresh_tokens.get(refresh_token).cloned() else {
+        let refresh_key = token_storage_key(refresh_token);
+        let Some(record) = self.refresh_tokens.get(&refresh_key).cloned() else {
             return Err(OAuthError::new(
                 "invalid_grant",
                 "refresh token is unknown or expired",
@@ -432,38 +544,75 @@ impl OAuthState {
                 }
                 requested
             }
-            None => record.scopes,
+            None => record.scopes.clone(),
         };
 
-        self.refresh_tokens.remove(refresh_token);
-        let response = self.issue_token_pair(
-            record.client_id,
-            record.grant_id,
+        let old_refresh = self
+            .refresh_tokens
+            .remove(&refresh_key)
+            .expect("validated refresh token exists");
+        let old_access_keys: Vec<String> = self
+            .tokens
+            .iter()
+            .filter(|(_, token)| token.grant_id == old_refresh.grant_id)
+            .map(|(key, _)| key.clone())
+            .collect();
+        let mut revoked_access_tokens = Vec::with_capacity(old_access_keys.len());
+        for key in old_access_keys {
+            if let Some(token) = self.tokens.remove(&key) {
+                revoked_access_tokens.push((key, token));
+            }
+        }
+
+        let (response, new_access_key, new_refresh_key) = match self.issue_token_pair(
+            old_refresh.client_id.clone(),
+            old_refresh.grant_id.clone(),
             scopes,
-            record.resource,
+            old_refresh.resource.clone(),
             lifetimes,
             now,
-        );
-        self.persist_oauth()?;
+        ) {
+            Ok(issued) => issued,
+            Err(err) => {
+                for (key, token) in revoked_access_tokens {
+                    self.tokens.insert(key, token);
+                }
+                self.refresh_tokens.insert(refresh_key, old_refresh);
+                return Err(err);
+            }
+        };
+
+        if let Err(err) = self.persist_oauth() {
+            self.tokens.remove(&new_access_key);
+            self.refresh_tokens.remove(&new_refresh_key);
+            for (key, token) in revoked_access_tokens {
+                self.tokens.insert(key, token);
+            }
+            self.refresh_tokens.insert(refresh_key, old_refresh);
+            return Err(err);
+        }
         Ok(response)
     }
 
     pub fn access_token_client(&mut self, token: &str) -> Option<OAuthClient> {
         self.prune_expired(SystemTime::now());
-        let client_id = self.tokens.get(token)?.client_id.as_deref()?;
+        let key = token_storage_key(token);
+        let client_id = self.tokens.get(&key)?.client_id.as_deref()?;
         self.clients.get(client_id).cloned()
     }
 
     pub fn access_token_grant_id(&mut self, token: &str) -> Option<String> {
         self.prune_expired(SystemTime::now());
-        self.tokens.get(token).map(|record| record.grant_id.clone())
+        let key = token_storage_key(token);
+        self.tokens.get(&key).map(|record| record.grant_id.clone())
     }
 
     pub fn access_token_valid(&mut self, token: &str) -> bool {
         let now = SystemTime::now();
         self.prune_expired(now);
+        let key = token_storage_key(token);
         self.tokens
-            .get(token)
+            .get(&key)
             .map(|record| record.expires_at > now)
             .unwrap_or(false)
     }
@@ -473,6 +622,44 @@ impl OAuthState {
         self.tokens.retain(|_, token| token.expires_at > now);
         self.refresh_tokens
             .retain(|_, token| token.expires_at > now);
+    }
+
+    fn check_token_capacity(&self, grant_id: &str) -> std::result::Result<(), OAuthError> {
+        if self.tokens.len() >= self.max_tokens {
+            return Err(OAuthError::new(
+                "temporarily_unavailable",
+                "maximum active access token capacity reached",
+            ));
+        }
+        if self.refresh_tokens.len() >= self.max_refresh_tokens {
+            return Err(OAuthError::new(
+                "temporarily_unavailable",
+                "maximum active refresh token capacity reached",
+            ));
+        }
+        let grant_access_count = self
+            .tokens
+            .values()
+            .filter(|token| token.grant_id == grant_id)
+            .count();
+        if grant_access_count >= self.max_tokens_per_grant {
+            return Err(OAuthError::new(
+                "temporarily_unavailable",
+                "maximum access token capacity reached for grant",
+            ));
+        }
+        let grant_refresh_count = self
+            .refresh_tokens
+            .values()
+            .filter(|token| token.grant_id == grant_id)
+            .count();
+        if grant_refresh_count >= self.max_refresh_tokens_per_grant {
+            return Err(OAuthError::new(
+                "temporarily_unavailable",
+                "maximum refresh token capacity reached for grant",
+            ));
+        }
+        Ok(())
     }
 
     fn persist_oauth(&self) -> std::result::Result<(), OAuthError> {
@@ -519,12 +706,16 @@ impl OAuthState {
         resource: String,
         lifetimes: TokenLifetimes,
         now: SystemTime,
-    ) -> TokenResponse {
+    ) -> std::result::Result<(TokenResponse, String, String), OAuthError> {
+        self.check_token_capacity(&grant_id)?;
+
         let access_token = format!("mcp_{}", random_url_token(32));
         let refresh_token = format!("mcp_rt_{}", random_url_token(48));
+        let access_key = token_storage_key(&access_token);
+        let refresh_key = token_storage_key(&refresh_token);
 
         self.tokens.insert(
-            access_token.clone(),
+            access_key.clone(),
             AccessToken {
                 expires_at: now + Duration::from_secs(lifetimes.access_token_secs),
                 client_id: Some(client_id.clone()),
@@ -532,7 +723,7 @@ impl OAuthState {
             },
         );
         self.refresh_tokens.insert(
-            refresh_token.clone(),
+            refresh_key.clone(),
             RefreshToken {
                 expires_at: now + Duration::from_secs(lifetimes.refresh_token_secs),
                 client_id,
@@ -542,12 +733,16 @@ impl OAuthState {
             },
         );
 
-        TokenResponse {
-            access_token,
-            refresh_token,
-            expires_in: lifetimes.access_token_secs,
-            scope: scopes.join(" "),
-        }
+        Ok((
+            TokenResponse {
+                access_token,
+                refresh_token,
+                expires_in: lifetimes.access_token_secs,
+                scope: scopes.join(" "),
+            },
+            access_key,
+            refresh_key,
+        ))
     }
 }
 
@@ -558,6 +753,19 @@ impl OAuthError {
             description: description.into(),
         }
     }
+}
+
+fn token_storage_key(token: &str) -> String {
+    format!("{TOKEN_HASH_PREFIX}{:x}", Sha256::digest(token.as_bytes()))
+}
+
+fn is_token_storage_key(key: &str) -> bool {
+    key.strip_prefix(TOKEN_HASH_PREFIX).is_some_and(|hex| {
+        hex.len() == 64
+            && hex
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+    })
 }
 
 fn pkce_matches(method: &str, challenge: &str, verifier: &str) -> bool {
@@ -598,9 +806,13 @@ fn check_private_permissions(path: &Path) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{AuthorizationCodeRequest, OAuthState, TokenLifetimes};
+    use super::{
+        is_token_storage_key, token_storage_key, AuthorizationCodeRequest, OAuthState,
+        TokenLifetimes,
+    };
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
     use sha2::{Digest, Sha256};
+    use std::fs;
     use tempfile::tempdir;
 
     #[test]
@@ -612,17 +824,19 @@ mod tests {
                 vec!["https://example.com/callback".into()],
             )
             .unwrap();
-        let tokens = state.issue_token_pair(
-            client.client_id.clone(),
-            "grant_for_test".into(),
-            vec!["mcp:tools".into()],
-            "https://mcp.example.com".into(),
-            TokenLifetimes {
-                access_token_secs: 60,
-                refresh_token_secs: 120,
-            },
-            std::time::SystemTime::now(),
-        );
+        let (tokens, _, _) = state
+            .issue_token_pair(
+                client.client_id.clone(),
+                "grant_for_test".into(),
+                vec!["mcp:tools".into()],
+                "https://mcp.example.com".into(),
+                TokenLifetimes {
+                    access_token_secs: 60,
+                    refresh_token_secs: 120,
+                },
+                std::time::SystemTime::now(),
+            )
+            .unwrap();
         let found = state.access_token_client(&tokens.access_token).unwrap();
         assert_eq!(found.client_id, client.client_id);
         assert_eq!(found.client_name.as_deref(), Some("Example MCP Desktop"));
@@ -633,15 +847,21 @@ mod tests {
     }
 
     #[test]
-    fn exchanges_authorization_code_with_pkce() {
+    fn exchanges_authorization_code_with_pkce_and_revokes_old_access_token_on_refresh() {
         let verifier = "correct horse battery staple";
         let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
         let mut state = OAuthState::load(None).unwrap();
+        let client = state
+            .register_client(
+                Some("Client 1".into()),
+                vec!["https://chatgpt.com/connector/oauth/callback".to_string()],
+            )
+            .unwrap();
 
         let code = state
             .issue_authorization_code(
                 AuthorizationCodeRequest {
-                    client_id: "client-1".to_string(),
+                    client_id: client.client_id.clone(),
                     redirect_uri: "https://chatgpt.com/connector/oauth/callback".to_string(),
                     code_challenge: challenge,
                     code_challenge_method: "S256".to_string(),
@@ -655,7 +875,7 @@ mod tests {
         let token = state
             .exchange_authorization_code(
                 &code,
-                "client-1",
+                &client.client_id,
                 "https://chatgpt.com/connector/oauth/callback",
                 verifier,
                 Some("https://mcp.example.com"),
@@ -673,7 +893,7 @@ mod tests {
         let refreshed = state
             .exchange_refresh_token(
                 &token.refresh_token,
-                "client-1",
+                &client.client_id,
                 Some("https://mcp.example.com"),
                 None,
                 TokenLifetimes {
@@ -684,6 +904,10 @@ mod tests {
             .expect("refresh succeeds");
         assert_ne!(refreshed.refresh_token, token.refresh_token);
         assert!(state.access_token_valid(&refreshed.access_token));
+        assert!(
+            !state.access_token_valid(&token.access_token),
+            "old access token for rotated grant must be revoked"
+        );
         assert_eq!(
             state
                 .access_token_grant_id(&refreshed.access_token)
@@ -694,7 +918,7 @@ mod tests {
         let err = state
             .exchange_refresh_token(
                 &token.refresh_token,
-                "client-1",
+                &client.client_id,
                 Some("https://mcp.example.com"),
                 None,
                 TokenLifetimes {
@@ -707,7 +931,7 @@ mod tests {
     }
 
     #[test]
-    fn persists_clients_and_refresh_tokens_across_restart() {
+    fn persists_clients_and_hashed_tokens_across_restart() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("oauth-state.json");
         let mut state = OAuthState::load(Some(path.clone())).unwrap();
@@ -748,7 +972,14 @@ mod tests {
             .unwrap();
         drop(state);
 
-        let mut restored = OAuthState::load(Some(path)).unwrap();
+        // Plaintext access and refresh tokens must never be written to disk.
+        let disk_contents = fs::read_to_string(&path).unwrap();
+        assert!(!disk_contents.contains(&token.access_token));
+        assert!(!disk_contents.contains(&token.refresh_token));
+        assert!(disk_contents.contains(&token_storage_key(&token.access_token)));
+        assert!(disk_contents.contains(&token_storage_key(&token.refresh_token)));
+
+        let mut restored = OAuthState::load(Some(path.clone())).unwrap();
         assert!(restored.has_client(&client.client_id));
         assert!(restored.access_token_valid(&token.access_token));
         let original_grant = restored.access_token_grant_id(&token.access_token).unwrap();
@@ -765,12 +996,302 @@ mod tests {
             )
             .expect("refresh token survives restart");
         assert_ne!(refreshed.refresh_token, token.refresh_token);
+        assert!(!restored.access_token_valid(&token.access_token));
         assert_eq!(
             restored
                 .access_token_grant_id(&refreshed.access_token)
                 .unwrap(),
             original_grant
         );
+
+        let rotated_disk = fs::read_to_string(&path).unwrap();
+        assert!(!rotated_disk.contains(&refreshed.access_token));
+        assert!(!rotated_disk.contains(&refreshed.refresh_token));
+    }
+
+    #[test]
+    fn migrates_legacy_plaintext_tokens_to_sha256_on_load() {
+        #[cfg(unix)]
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("oauth-state.json");
+        let future = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+        let legacy_json = serde_json::json!({
+            "clients": {
+                "client_legacy": {
+                    "client_id": "client_legacy",
+                    "client_name": "Legacy",
+                    "redirect_uris": ["https://example.com/cb"],
+                    "issued_at_unix": 1700000000
+                }
+            },
+            "tokens": {
+                "mcp_legacy_plain_access": {
+                    "expires_at": future,
+                    "client_id": "client_legacy",
+                    "grant_id": "grant_legacy"
+                }
+            },
+            "refresh_tokens": {
+                "mcp_rt_legacy_plain_refresh": {
+                    "expires_at": future,
+                    "client_id": "client_legacy",
+                    "grant_id": "grant_legacy",
+                    "scopes": ["mcp:tools"],
+                    "resource": "https://mcp.example.com"
+                }
+            }
+        });
+        fs::write(&path, serde_json::to_vec(&legacy_json).unwrap()).unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let mut state = OAuthState::load(Some(path.clone())).unwrap();
+        assert!(state.tokens.keys().all(|key| is_token_storage_key(key)));
+        assert!(state
+            .refresh_tokens
+            .keys()
+            .all(|key| is_token_storage_key(key)));
+        assert!(state.access_token_valid("mcp_legacy_plain_access"));
+
+        let rewritten = fs::read_to_string(&path).unwrap();
+        assert!(!rewritten.contains("mcp_legacy_plain_access"));
+        assert!(!rewritten.contains("mcp_rt_legacy_plain_refresh"));
+
+        let rotated = state
+            .exchange_refresh_token(
+                "mcp_rt_legacy_plain_refresh",
+                "client_legacy",
+                Some("https://mcp.example.com"),
+                None,
+                TokenLifetimes {
+                    access_token_secs: 600,
+                    refresh_token_secs: 1200,
+                },
+            )
+            .expect("migrated refresh token works");
+        assert!(!state.access_token_valid("mcp_legacy_plain_access"));
+        assert!(state.access_token_valid(&rotated.access_token));
+    }
+
+    #[test]
+    fn rejects_unregistered_client_and_unregistered_redirect_when_issuing_code() {
+        let mut state = OAuthState::load(None).unwrap();
+        let err = state
+            .issue_authorization_code(
+                AuthorizationCodeRequest {
+                    client_id: "unregistered-client".into(),
+                    redirect_uri: "https://example.com/cb".into(),
+                    code_challenge: "challenge".into(),
+                    code_challenge_method: "S256".into(),
+                    scopes: vec!["mcp:tools".into()],
+                    resource: "https://mcp.example.com".into(),
+                },
+                600,
+            )
+            .expect_err("unregistered client must be rejected");
+        assert_eq!(err.error, "unauthorized_client");
+
+        let client = state
+            .register_client(
+                Some("Registered".into()),
+                vec!["https://allowed.example/cb".into()],
+            )
+            .unwrap();
+        let err = state
+            .issue_authorization_code(
+                AuthorizationCodeRequest {
+                    client_id: client.client_id,
+                    redirect_uri: "https://evil.example/cb".into(),
+                    code_challenge: "challenge".into(),
+                    code_challenge_method: "S256".into(),
+                    scopes: vec!["mcp:tools".into()],
+                    resource: "https://mcp.example.com".into(),
+                },
+                600,
+            )
+            .expect_err("unregistered redirect_uri must be rejected");
+        assert_eq!(err.error, "invalid_request");
+    }
+
+    #[test]
+    fn enforces_global_and_per_grant_token_capacity_limits() {
+        let mut state = OAuthState::load(None).unwrap();
+        state.set_token_limits(3, 3, 1, 1);
+        let client = state
+            .register_client(Some("Cap".into()), vec!["https://example.com/cb".into()])
+            .unwrap();
+        let lifetimes = TokenLifetimes {
+            access_token_secs: 600,
+            refresh_token_secs: 1200,
+        };
+        let now = std::time::SystemTime::now();
+
+        state
+            .issue_token_pair(
+                client.client_id.clone(),
+                "grant_a".into(),
+                vec!["mcp:tools".into()],
+                "https://mcp.example.com".into(),
+                lifetimes,
+                now,
+            )
+            .unwrap();
+        // Per-grant limit of 1 rejects a second pair on the same grant.
+        let per_grant_err = state
+            .issue_token_pair(
+                client.client_id.clone(),
+                "grant_a".into(),
+                vec!["mcp:tools".into()],
+                "https://mcp.example.com".into(),
+                lifetimes,
+                now,
+            )
+            .expect_err("per-grant cap must reject");
+        assert_eq!(per_grant_err.error, "temporarily_unavailable");
+
+        // Distinct grants succeed up to global cap of 3.
+        for grant in ["grant_b", "grant_c"] {
+            state
+                .issue_token_pair(
+                    client.client_id.clone(),
+                    grant.into(),
+                    vec!["mcp:tools".into()],
+                    "https://mcp.example.com".into(),
+                    lifetimes,
+                    now,
+                )
+                .unwrap();
+        }
+        let global_err = state
+            .issue_token_pair(
+                client.client_id,
+                "grant_d".into(),
+                vec!["mcp:tools".into()],
+                "https://mcp.example.com".into(),
+                lifetimes,
+                now,
+            )
+            .expect_err("global token cap must reject");
+        assert_eq!(global_err.error, "temporarily_unavailable");
+    }
+
+    #[test]
+    fn rolls_back_memory_state_when_persistence_fails_during_token_exchanges() {
+        let dir = tempdir().unwrap();
+        let state_path = dir.path().join("oauth-state.json");
+        let mut state = OAuthState::load(Some(state_path.clone())).unwrap();
+        let client = state
+            .register_client(
+                Some("Rollback".into()),
+                vec!["https://example.com/cb".into()],
+            )
+            .unwrap();
+        let verifier = "rollback verifier";
+        let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+        let lifetimes = TokenLifetimes {
+            access_token_secs: 600,
+            refresh_token_secs: 1200,
+        };
+
+        // First issue a valid token pair so we can test refresh rollback too.
+        let code1 = state
+            .issue_authorization_code(
+                AuthorizationCodeRequest {
+                    client_id: client.client_id.clone(),
+                    redirect_uri: "https://example.com/cb".into(),
+                    code_challenge: challenge.clone(),
+                    code_challenge_method: "S256".into(),
+                    scopes: vec!["mcp:tools".into()],
+                    resource: "https://mcp.example.com".into(),
+                },
+                600,
+            )
+            .unwrap();
+        let initial = state
+            .exchange_authorization_code(
+                &code1,
+                &client.client_id,
+                "https://example.com/cb",
+                verifier,
+                Some("https://mcp.example.com"),
+                lifetimes,
+            )
+            .unwrap();
+
+        let code2 = state
+            .issue_authorization_code(
+                AuthorizationCodeRequest {
+                    client_id: client.client_id.clone(),
+                    redirect_uri: "https://example.com/cb".into(),
+                    code_challenge: challenge,
+                    code_challenge_method: "S256".into(),
+                    scopes: vec!["mcp:tools".into()],
+                    resource: "https://mcp.example.com".into(),
+                },
+                600,
+            )
+            .unwrap();
+
+        // Replace state_path with a directory so persist() fails deterministically.
+        fs::remove_file(&state_path).unwrap();
+        fs::create_dir(&state_path).unwrap();
+
+        // 1. exchange_authorization_code must roll back tokens AND keep code2 usable.
+        let err = state
+            .exchange_authorization_code(
+                &code2,
+                &client.client_id,
+                "https://example.com/cb",
+                verifier,
+                Some("https://mcp.example.com"),
+                lifetimes,
+            )
+            .expect_err("persist failure must fail code exchange");
+        assert_eq!(err.error, "server_error");
+        assert_eq!(state.tokens.len(), 1);
+        assert_eq!(state.refresh_tokens.len(), 1);
+        assert!(state.codes.contains_key(&code2));
+
+        // 2. exchange_refresh_token must roll back new tokens AND keep old access/refresh tokens intact.
+        let err = state
+            .exchange_refresh_token(
+                &initial.refresh_token,
+                &client.client_id,
+                Some("https://mcp.example.com"),
+                None,
+                lifetimes,
+            )
+            .expect_err("persist failure must fail refresh exchange");
+        assert_eq!(err.error, "server_error");
+        assert_eq!(state.tokens.len(), 1);
+        assert_eq!(state.refresh_tokens.len(), 1);
+        assert!(state.access_token_valid(&initial.access_token));
+
+        // Restore writable path and confirm both rolled-back code2 and initial.refresh_token still work.
+        fs::remove_dir(&state_path).unwrap();
+        state
+            .exchange_authorization_code(
+                &code2,
+                &client.client_id,
+                "https://example.com/cb",
+                verifier,
+                Some("https://mcp.example.com"),
+                lifetimes,
+            )
+            .expect("rolled-back code2 succeeds once disk recovers");
+        let rotated = state
+            .exchange_refresh_token(
+                &initial.refresh_token,
+                &client.client_id,
+                Some("https://mcp.example.com"),
+                None,
+                lifetimes,
+            )
+            .expect("rolled-back refresh token succeeds once disk recovers");
+        assert!(!state.access_token_valid(&initial.access_token));
+        assert!(state.access_token_valid(&rotated.access_token));
     }
 
     #[test]
@@ -778,12 +1299,18 @@ mod tests {
         let verifier = "same verifier";
         let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
         let mut state = OAuthState::load(None).unwrap();
+        let client = state
+            .register_client(
+                Some("Same Client".into()),
+                vec!["https://example.test/callback".into()],
+            )
+            .unwrap();
         let mut grants = Vec::new();
         for _ in 0..2 {
             let code = state
                 .issue_authorization_code(
                     AuthorizationCodeRequest {
-                        client_id: "same-client".into(),
+                        client_id: client.client_id.clone(),
                         redirect_uri: "https://example.test/callback".into(),
                         code_challenge: challenge.clone(),
                         code_challenge_method: "S256".into(),
@@ -796,7 +1323,7 @@ mod tests {
             let tokens = state
                 .exchange_authorization_code(
                     &code,
-                    "same-client",
+                    &client.client_id,
                     "https://example.test/callback",
                     verifier,
                     None,
@@ -816,10 +1343,16 @@ mod tests {
         let verifier = "verifier";
         let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
         let mut state = OAuthState::load(None).unwrap();
+        let client = state
+            .register_client(
+                Some("Client 1".into()),
+                vec!["https://chatgpt.com/connector/oauth/callback".to_string()],
+            )
+            .unwrap();
         let code = state
             .issue_authorization_code(
                 AuthorizationCodeRequest {
-                    client_id: "client-1".to_string(),
+                    client_id: client.client_id.clone(),
                     redirect_uri: "https://chatgpt.com/connector/oauth/callback".to_string(),
                     code_challenge: challenge,
                     code_challenge_method: "S256".to_string(),
@@ -832,7 +1365,7 @@ mod tests {
 
         let _ = state.exchange_authorization_code(
             &code,
-            "client-1",
+            &client.client_id,
             "https://chatgpt.com/connector/oauth/callback",
             verifier,
             Some("https://mcp.example.com"),
@@ -845,7 +1378,7 @@ mod tests {
         let err = state
             .exchange_authorization_code(
                 &code,
-                "client-1",
+                &client.client_id,
                 "https://chatgpt.com/connector/oauth/callback",
                 verifier,
                 Some("https://mcp.example.com"),
@@ -883,17 +1416,19 @@ mod tests {
             .unwrap();
 
         // Give client 1 an active token pair and client 3 an active authorization code.
-        state.issue_token_pair(
-            active_token_client.client_id.clone(),
-            "grant_1".into(),
-            vec!["mcp:tools".into()],
-            "https://mcp.example.com".into(),
-            TokenLifetimes {
-                access_token_secs: 600,
-                refresh_token_secs: 1200,
-            },
-            std::time::SystemTime::now(),
-        );
+        state
+            .issue_token_pair(
+                active_token_client.client_id.clone(),
+                "grant_1".into(),
+                vec!["mcp:tools".into()],
+                "https://mcp.example.com".into(),
+                TokenLifetimes {
+                    access_token_secs: 600,
+                    refresh_token_secs: 1200,
+                },
+                std::time::SystemTime::now(),
+            )
+            .unwrap();
         state
             .issue_authorization_code(
                 AuthorizationCodeRequest {
@@ -953,6 +1488,19 @@ mod tests {
         let mut state = OAuthState::load(None).unwrap();
         state.set_limits(10, 2);
 
+        let c1 = state
+            .register_client(Some("c1".into()), vec!["https://example.com/cb".into()])
+            .unwrap();
+        let c2 = state
+            .register_client(Some("c2".into()), vec!["https://example.com/cb".into()])
+            .unwrap();
+        let c3 = state
+            .register_client(Some("c3".into()), vec!["https://example.com/cb".into()])
+            .unwrap();
+        let c4 = state
+            .register_client(Some("c4".into()), vec!["https://example.com/cb".into()])
+            .unwrap();
+
         let make_req = |client: &str| AuthorizationCodeRequest {
             client_id: client.to_string(),
             redirect_uri: "https://example.com/cb".to_string(),
@@ -962,15 +1510,21 @@ mod tests {
             resource: "https://mcp.example.com".to_string(),
         };
 
-        let code1 = state.issue_authorization_code(make_req("c1"), 600).unwrap();
-        let _code2 = state.issue_authorization_code(make_req("c2"), 0).unwrap();
+        let code1 = state
+            .issue_authorization_code(make_req(&c1.client_id), 600)
+            .unwrap();
+        let _code2 = state
+            .issue_authorization_code(make_req(&c2.client_id), 0)
+            .unwrap();
 
         // Expiring code2 (ttl=0) is pruned before enforcing the limit, so issuing code3 succeeds.
-        let _code3 = state.issue_authorization_code(make_req("c3"), 600).unwrap();
+        let _code3 = state
+            .issue_authorization_code(make_req(&c3.client_id), 600)
+            .unwrap();
 
         // Now both code1 and code3 are active (len == 2 == max_codes): issuing another must fail.
         let err = state
-            .issue_authorization_code(make_req("c4"), 600)
+            .issue_authorization_code(make_req(&c4.client_id), 600)
             .expect_err("must reject when code capacity is full");
         assert_eq!(err.error, "temporarily_unavailable");
 
@@ -978,7 +1532,7 @@ mod tests {
         state
             .exchange_authorization_code(
                 &code1,
-                "c1",
+                &c1.client_id,
                 "https://example.com/cb",
                 verifier,
                 Some("https://mcp.example.com"),
@@ -988,6 +1542,8 @@ mod tests {
                 },
             )
             .unwrap();
-        assert!(state.issue_authorization_code(make_req("c4"), 600).is_ok());
+        assert!(state
+            .issue_authorization_code(make_req(&c4.client_id), 600)
+            .is_ok());
     }
 }

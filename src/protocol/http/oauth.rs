@@ -312,61 +312,71 @@ fn handle_authorize(state: Arc<AppState>, mut request: Request, method: Method) 
         Err(err) => return redirect_authorize_error(request, &params, err.error),
     };
 
-    if let Some(expected_password) = state.config.server.oauth_authorization_password.as_deref() {
-        if method != Method::Post {
-            return respond_authorization_html(
-                request,
-                200,
-                oauth_page::render(&state, &params, None, FAVICON_PATH, AUTHORIZE_PATH),
-                redirect_uri,
-            );
-        }
+    let Some(expected_password) = state
+        .config
+        .server
+        .oauth_authorization_password
+        .as_deref()
+        .filter(|password| !password.trim().is_empty())
+    else {
+        return respond_oauth_error(
+            request,
+            503,
+            OAuthError::new(
+                "server_error",
+                "OAuth authorization requires server.oauth_authorization_password to be configured",
+            ),
+        );
+    };
 
-        if params.get("decision").map(String::as_str) == Some("deny") {
-            return redirect_authorize_error(request, &params, "access_denied");
-        }
+    if method != Method::Post {
+        return respond_authorization_html(
+            request,
+            200,
+            oauth_page::render(&state, &params, None, FAVICON_PATH, AUTHORIZE_PATH),
+            redirect_uri,
+        );
+    }
 
-        let ip = request
-            .remote_addr()
-            .map(|addr| addr.ip().to_string())
-            .unwrap_or_else(|| "unknown".to_string());
-        if is_authorize_rate_limited(&ip) {
-            return respond_authorization_html(
-                request,
-                429,
-                oauth_page::render(
-                    &state,
-                    &params,
-                    Some("Too many failed authorization attempts. Please try again later."),
-                    FAVICON_PATH,
-                    AUTHORIZE_PATH,
-                ),
-                redirect_uri,
-            );
-        }
-
-        if !authorization_password_matches(
-            params.get("password").map(String::as_str),
-            expected_password,
-        ) {
-            let limited = record_failed_authorize(&ip);
-            let message = if limited {
-                "Too many failed authorization attempts. Please try again later."
-            } else {
-                "Incorrect authorization password. Please try again."
-            };
-            return respond_authorization_html(
-                request,
-                if limited { 429 } else { 401 },
-                oauth_page::render(&state, &params, Some(message), FAVICON_PATH, AUTHORIZE_PATH),
-                redirect_uri,
-            );
-        }
-
-        clear_failed_authorize_attempts(&ip);
-    } else if params.get("decision").map(String::as_str) == Some("deny") {
+    if params.get("decision").map(String::as_str) == Some("deny") {
         return redirect_authorize_error(request, &params, "access_denied");
     }
+
+    let ip = super::client_ip(&state, &request);
+    if is_authorize_rate_limited(&ip) {
+        return respond_authorization_html(
+            request,
+            429,
+            oauth_page::render(
+                &state,
+                &params,
+                Some("Too many failed authorization attempts. Please try again later."),
+                FAVICON_PATH,
+                AUTHORIZE_PATH,
+            ),
+            redirect_uri,
+        );
+    }
+
+    if !authorization_password_matches(
+        params.get("password").map(String::as_str),
+        expected_password,
+    ) {
+        let limited = record_failed_authorize(&ip);
+        let message = if limited {
+            "Too many failed authorization attempts. Please try again later."
+        } else {
+            "Incorrect authorization password. Please try again."
+        };
+        return respond_authorization_html(
+            request,
+            if limited { 429 } else { 401 },
+            oauth_page::render(&state, &params, Some(message), FAVICON_PATH, AUTHORIZE_PATH),
+            redirect_uri,
+        );
+    }
+
+    clear_failed_authorize_attempts(&ip);
     let code = match state.oauth.lock().unwrap().issue_authorization_code(
         AuthorizationCodeRequest {
             client_id: client_id.to_string(),
@@ -493,7 +503,14 @@ fn respond_token_exchange(
                 "scope": token.scope,
             }),
         ),
-        Err(err) => respond_oauth_error(request, 400, err),
+        Err(err) => {
+            let status = match err.error {
+                "temporarily_unavailable" => 503,
+                "server_error" => 500,
+                _ => 400,
+            };
+            respond_oauth_error(request, status, err)
+        }
     }
 }
 
@@ -529,12 +546,11 @@ fn client_redirect_allowed(state: &AppState, client_id: &str, redirect_uri: &str
         return false;
     }
 
-    let oauth = state.oauth.lock().unwrap();
-    if oauth.has_client(client_id) {
-        return oauth.client_allows_redirect(client_id, redirect_uri);
-    }
-
-    true
+    let oauth = state
+        .oauth
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    oauth.client_allows_redirect(client_id, redirect_uri)
 }
 
 fn redirect_uri_allowed(uri: &str) -> bool {
@@ -625,7 +641,9 @@ fn prune_authorize_attempts(attempts: &mut HashMap<String, VecDeque<Instant>>, n
 }
 
 fn is_authorize_rate_limited(ip: &str) -> bool {
-    let mut attempts = failed_authorizations().lock().unwrap();
+    let mut attempts = failed_authorizations()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     is_authorize_rate_limited_at(&mut attempts, ip, Instant::now())
 }
 
@@ -641,7 +659,9 @@ fn is_authorize_rate_limited_at(
 }
 
 fn record_failed_authorize(ip: &str) -> bool {
-    let mut attempts = failed_authorizations().lock().unwrap();
+    let mut attempts = failed_authorizations()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     record_failed_authorize_at(&mut attempts, ip, Instant::now(), MAX_TRACKED_AUTHORIZE_IPS)
 }
 
@@ -667,7 +687,10 @@ fn record_failed_authorize_at(
 }
 
 fn clear_failed_authorize_attempts(ip: &str) {
-    failed_authorizations().lock().unwrap().remove(ip);
+    failed_authorizations()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(ip);
 }
 
 fn oauth_body_too_large_error(limit: usize) -> OAuthError {
@@ -953,6 +976,16 @@ mod tests {
         config.server.oauth_state_file = None;
         config.activity.enabled = false;
         let state = Arc::new(AppState::new(config).expect("state initializes"));
+        let redirect_uri = "http://127.0.0.1:43123/cb";
+        let client = state
+            .oauth
+            .lock()
+            .unwrap()
+            .register_client(
+                Some("Test Client".to_string()),
+                vec![redirect_uri.to_string()],
+            )
+            .expect("client registers");
 
         let server = Server::http("127.0.0.1:0").expect("bind ephemeral port");
         let addr = server.server_addr().to_ip().expect("tcp address");
@@ -960,6 +993,7 @@ mod tests {
 
         let worker = thread::spawn(move || {
             for expected_method in [
+                Method::Get,
                 Method::Get,
                 Method::Get,
                 Method::Post,
@@ -978,9 +1012,9 @@ mod tests {
             }
         });
 
-        let redirect_uri = "http://127.0.0.1:43123/cb";
         let base_params = format!(
-            "client_id=test-client&response_type=code&code_challenge=abc123&code_challenge_method=S256&state=xyz&redirect_uri={}",
+            "client_id={}&response_type=code&code_challenge=abc123&code_challenge_method=S256&state=xyz&redirect_uri={}",
+            percent_encode(&client.client_id),
             percent_encode(redirect_uri)
         );
 
@@ -992,6 +1026,22 @@ mod tests {
             stream.read_to_string(&mut response).expect("read response");
             response
         };
+
+        // 0. Unregistered client_id must be rejected with 400 and never redirect.
+        let unregistered_resp = send_raw(format!(
+            "GET {AUTHORIZE_PATH}?client_id=unregistered-client&response_type=code&code_challenge=abc123&code_challenge_method=S256&state=xyz&redirect_uri={} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n",
+            percent_encode(redirect_uri)
+        ));
+        assert!(
+            unregistered_resp.starts_with("HTTP/1.1 400"),
+            "expected 400 for unregistered client_id, got: {unregistered_resp}"
+        );
+        assert!(
+            !unregistered_resp
+                .to_ascii_lowercase()
+                .contains("\r\nlocation:"),
+            "unregistered client_id must not redirect: {unregistered_resp}"
+        );
 
         // 1. GET with correct password in query must render 200 consent page, NOT issue code or echo password.
         let get_with_password = send_raw(format!(
@@ -1073,7 +1123,7 @@ mod tests {
 
         worker.join().expect("server thread finished cleanly");
 
-        // 6. Without oauth_authorization_password configured, GET preserves existing 302 behavior.
+        // 6. Without oauth_authorization_password configured, GET must fail closed (503) and never issue a code.
         let mut no_pw_config = Config::default();
         no_pw_config.server.oauth_enabled = true;
         no_pw_config.server.oauth_authorization_password = None;
@@ -1081,6 +1131,20 @@ mod tests {
         no_pw_config.server.oauth_state_file = None;
         no_pw_config.activity.enabled = false;
         let no_pw_state = Arc::new(AppState::new(no_pw_config).expect("state initializes"));
+        let no_pw_client = no_pw_state
+            .oauth
+            .lock()
+            .unwrap()
+            .register_client(
+                Some("NoPw Client".to_string()),
+                vec![redirect_uri.to_string()],
+            )
+            .expect("client registers");
+        let no_pw_params = format!(
+            "client_id={}&response_type=code&code_challenge=abc123&code_challenge_method=S256&state=xyz&redirect_uri={}",
+            percent_encode(&no_pw_client.client_id),
+            percent_encode(redirect_uri)
+        );
 
         let no_pw_server = Server::http("127.0.0.1:0").expect("bind ephemeral port");
         let no_pw_addr = no_pw_server.server_addr().to_ip().expect("tcp address");
@@ -1097,7 +1161,7 @@ mod tests {
 
         let mut stream = TcpStream::connect(no_pw_addr).expect("connect to test server");
         let req = format!(
-            "GET {AUTHORIZE_PATH}?{base_params} HTTP/1.1\r\nHost: {no_pw_addr}\r\nConnection: close\r\n\r\n"
+            "GET {AUTHORIZE_PATH}?{no_pw_params} HTTP/1.1\r\nHost: {no_pw_addr}\r\nConnection: close\r\n\r\n"
         );
         stream.write_all(req.as_bytes()).expect("write request");
         stream.flush().expect("flush request");
@@ -1106,12 +1170,12 @@ mod tests {
             .read_to_string(&mut no_pw_resp)
             .expect("read response");
         assert!(
-            no_pw_resp.starts_with("HTTP/1.1 302"),
-            "expected 302 when no authorization password is configured, got: {no_pw_resp}"
+            no_pw_resp.starts_with("HTTP/1.1 503"),
+            "expected 503 when authorization password is not configured, got: {no_pw_resp}"
         );
         assert!(
-            no_pw_resp.contains("Location: http://127.0.0.1:43123/cb?code="),
-            "expected authorization code redirect without password, got: {no_pw_resp}"
+            !no_pw_resp.to_ascii_lowercase().contains("\r\nlocation:"),
+            "must not silently redirect or issue code without password: {no_pw_resp}"
         );
         no_pw_worker.join().expect("no-pw server thread finished");
     }
@@ -1241,6 +1305,16 @@ mod tests {
         config.server.oauth_state_file = None;
         config.activity.enabled = false;
         let state = Arc::new(AppState::new(config).expect("state initializes"));
+        let redirect_uri = "http://127.0.0.1:43123/cb";
+        let client = state
+            .oauth
+            .lock()
+            .unwrap()
+            .register_client(
+                Some("Rate Limit Client".to_string()),
+                vec![redirect_uri.to_string()],
+            )
+            .expect("client registers");
 
         let server = Server::http("127.0.0.1:0").expect("bind ephemeral port");
         let addr = server.server_addr().to_ip().expect("tcp address");
@@ -1260,9 +1334,9 @@ mod tests {
             }
         });
 
-        let redirect_uri = "http://127.0.0.1:43123/cb";
         let base_params = format!(
-            "client_id=test-client&response_type=code&code_challenge=abc123&code_challenge_method=S256&state=xyz&redirect_uri={}",
+            "client_id={}&response_type=code&code_challenge=abc123&code_challenge_method=S256&state=xyz&redirect_uri={}",
+            percent_encode(&client.client_id),
             percent_encode(redirect_uri)
         );
         let post_authorize = |password: &str| -> String {

@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     fs,
+    net::IpAddr,
     path::{Path, PathBuf},
 };
 
@@ -140,6 +141,9 @@ pub struct ServerConfig {
 
     #[serde(default = "default_public_base_url")]
     pub public_base_url: Option<String>,
+
+    #[serde(default = "default_trusted_proxies")]
+    pub trusted_proxies: Vec<String>,
 
     #[serde(default = "default_oauth_authorization_password")]
     pub oauth_authorization_password: Option<String>,
@@ -350,6 +354,7 @@ impl Default for ServerConfig {
             http_bearer_token: default_http_bearer_token(),
             oauth_enabled: default_oauth_enabled(),
             public_base_url: default_public_base_url(),
+            trusted_proxies: default_trusted_proxies(),
             oauth_authorization_password: default_oauth_authorization_password(),
             oauth_scopes: default_oauth_scopes(),
             oauth_allow_dynamic_client_registration:
@@ -484,6 +489,95 @@ fn default_public_base_url() -> Option<String> {
         .ok()
         .map(|url| url.trim_end_matches('/').to_string())
         .filter(|url| !url.is_empty())
+}
+
+fn default_trusted_proxies() -> Vec<String> {
+    std::env::var("MCP_TARGET_OPS_TRUSTED_PROXIES")
+        .ok()
+        .map(|value| {
+            value
+                .split(|ch: char| ch == ',' || ch.is_ascii_whitespace())
+                .filter(|entry| !entry.is_empty())
+                .map(ToString::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub fn is_valid_trusted_proxy_spec(spec: &str) -> bool {
+    parse_trusted_proxy_spec(spec).is_some()
+}
+
+pub fn is_trusted_proxy(trusted_proxies: &[String], ip: IpAddr) -> bool {
+    trusted_proxies
+        .iter()
+        .any(|spec| ip_matches_trusted_proxy(ip, spec))
+}
+
+pub fn ip_matches_trusted_proxy(ip: IpAddr, spec: &str) -> bool {
+    let Some(parsed) = parse_trusted_proxy_spec(spec) else {
+        return false;
+    };
+    match parsed {
+        TrustedProxySpec::Ip(target) => ip.to_canonical() == target.to_canonical(),
+        TrustedProxySpec::CidrV4 { network, prefix } => {
+            let IpAddr::V4(v4) = ip.to_canonical() else {
+                return false;
+            };
+            let mask = if prefix == 0 {
+                0
+            } else {
+                !0_u32 << (32 - prefix)
+            };
+            (u32::from(v4) & mask) == (u32::from(network) & mask)
+        }
+        TrustedProxySpec::CidrV6 { network, prefix } => {
+            let IpAddr::V6(v6) = ip else {
+                return false;
+            };
+            let mask = if prefix == 0 {
+                0
+            } else {
+                !0_u128 << (128 - prefix)
+            };
+            (u128::from(v6) & mask) == (u128::from(network) & mask)
+        }
+    }
+}
+
+enum TrustedProxySpec {
+    Ip(IpAddr),
+    CidrV4 {
+        network: std::net::Ipv4Addr,
+        prefix: u8,
+    },
+    CidrV6 {
+        network: std::net::Ipv6Addr,
+        prefix: u8,
+    },
+}
+
+fn parse_trusted_proxy_spec(spec: &str) -> Option<TrustedProxySpec> {
+    if spec.is_empty() || spec.trim() != spec {
+        return None;
+    }
+    if let Some((addr_part, prefix_part)) = spec.split_once('/') {
+        if prefix_part.is_empty() || !prefix_part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let prefix = prefix_part.parse::<u8>().ok()?;
+        match addr_part.parse::<IpAddr>().ok()? {
+            IpAddr::V4(network) if prefix <= 32 => {
+                Some(TrustedProxySpec::CidrV4 { network, prefix })
+            }
+            IpAddr::V6(network) if prefix <= 128 => {
+                Some(TrustedProxySpec::CidrV6 { network, prefix })
+            }
+            _ => None,
+        }
+    } else {
+        spec.parse::<IpAddr>().ok().map(TrustedProxySpec::Ip)
+    }
 }
 
 fn default_oauth_authorization_password() -> Option<String> {
@@ -956,6 +1050,89 @@ mod tests {
             assert!(
                 err.contains("reserved downstream MCP header"),
                 "expected reserved secret header {reserved} to fail, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn oauth_enabled_requires_authorization_password() {
+        let mut config = parse_config(
+            r#"
+            [server]
+            oauth_enabled = true
+            "#,
+        );
+        config.server.oauth_authorization_password = None;
+        let err = config
+            .validate()
+            .expect_err("oauth_enabled without authorization password must fail");
+        assert!(err
+            .to_string()
+            .contains("server.oauth_authorization_password"));
+
+        config.server.oauth_authorization_password = Some("strong-secret-pass".to_string());
+        config
+            .validate()
+            .expect("oauth_enabled with password passes");
+    }
+
+    #[test]
+    fn validates_and_matches_trusted_proxies() {
+        let config = parse_config(
+            r#"
+            [server]
+            trusted_proxies = ["127.0.0.1", "10.0.0.0/8", "::1", "fd00::/8"]
+            "#,
+        );
+        config.validate().expect("valid trusted proxies");
+
+        assert!(is_trusted_proxy(
+            &config.server.trusted_proxies,
+            "127.0.0.1".parse().unwrap()
+        ));
+        assert!(is_trusted_proxy(
+            &config.server.trusted_proxies,
+            "::ffff:127.0.0.1".parse().unwrap()
+        ));
+        assert!(is_trusted_proxy(
+            &config.server.trusted_proxies,
+            "10.23.45.67".parse().unwrap()
+        ));
+        assert!(is_trusted_proxy(
+            &config.server.trusted_proxies,
+            "::ffff:10.23.45.67".parse().unwrap()
+        ));
+        assert!(is_trusted_proxy(
+            &config.server.trusted_proxies,
+            "::1".parse().unwrap()
+        ));
+        assert!(is_trusted_proxy(
+            &config.server.trusted_proxies,
+            "fd12::1".parse().unwrap()
+        ));
+        assert!(!is_trusted_proxy(
+            &config.server.trusted_proxies,
+            "192.168.1.1".parse().unwrap()
+        ));
+        assert!(!is_trusted_proxy(
+            &config.server.trusted_proxies,
+            "2001:db8::1".parse().unwrap()
+        ));
+
+        for invalid in [
+            "not-an-ip",
+            "127.0.0.1/33",
+            "::1/129",
+            "127.0.0.1/",
+            " 127.0.0.1",
+            "127.0.0.1/+8",
+            "127.0.0.1/8/8",
+        ] {
+            let bad = parse_config(&format!("[server]\ntrusted_proxies = [{invalid:?}]\n"));
+            let err = bad.validate().expect_err("invalid trusted proxy must fail");
+            assert!(
+                err.to_string().contains("trusted_proxies"),
+                "unexpected error for {invalid:?}: {err}"
             );
         }
     }

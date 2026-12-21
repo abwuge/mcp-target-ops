@@ -17,7 +17,12 @@ pub(super) fn request_authorized(state: &AppState, request: &Request) -> bool {
         return true;
     }
 
-    oauth_configured && state.oauth.lock().unwrap().access_token_valid(token)
+    oauth_configured
+        && state
+            .oauth
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .access_token_valid(token)
 }
 
 fn static_bearer_matches(configured: Option<&str>, candidate: &str) -> bool {
@@ -31,7 +36,12 @@ pub(super) fn oauth_client_metadata(
     let Some(token) = bearer_token(request) else {
         return (None, None);
     };
-    let Some(client) = state.oauth.lock().unwrap().access_token_client(token) else {
+    let Some(client) = state
+        .oauth
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .access_token_client(token)
+    else {
         return (None, None);
     };
     (Some(client.client_id), client.client_name)
@@ -47,20 +57,18 @@ pub(super) fn job_owner_key(state: &AppState, request: &Request) -> String {
         return format!("static-bearer:{}", token_fingerprint(token));
     }
     if state.config.server.oauth_enabled {
-        if let Some(grant_id) = state.oauth.lock().unwrap().access_token_grant_id(token) {
+        if let Some(grant_id) = state
+            .oauth
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .access_token_grant_id(token)
+        {
             return format!("oauth-grant:{grant_id}");
         }
     }
     // Validated earlier; a just-expired credential must not inherit another
     // grant's jobs, even if its MCP session header is reused.
     format!("bearer:{}", token_fingerprint(token))
-}
-
-pub(super) fn caller_key(request: &Request) -> String {
-    if let Some(session_id) = mcp_session_id(request) {
-        return format!("session:{session_id}");
-    }
-    credential_caller_key(request)
 }
 
 /// Modern MCP ignores Mcp-Session-Id completely; do not let an old header

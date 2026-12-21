@@ -3,7 +3,7 @@ use crate::core::{
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use rand::{rngs::OsRng, RngCore};
-use rusqlite::{params, params_from_iter, types::Value as SqlValue, Connection};
+use rusqlite::{params, params_from_iter, types::Value as SqlValue, Connection, OpenFlags};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -32,6 +32,25 @@ pub struct Caller {
 }
 
 impl Caller {
+    pub fn scoped_session_key(job_owner_key: &str, session_id: &str) -> String {
+        let mut hash = Sha256::new();
+        hash.update(job_owner_key.as_bytes());
+        hash.update(b"\0");
+        hash.update(session_id.as_bytes());
+        format!("session:{:x}", hash.finalize())
+    }
+
+    pub fn from_scoped_session(session_id: &str, job_owner_key: &str) -> Self {
+        Self {
+            key: Self::scoped_session_key(job_owner_key, session_id),
+            job_owner_key: job_owner_key.to_string(),
+            grouping: "mcp_session".to_string(),
+            transport: "http".to_string(),
+            session_id: Some(session_id.to_string()),
+            ..Default::default()
+        }
+    }
+
     pub fn group_by_thread(&mut self, thread_id: &str) {
         if thread_id.is_empty()
             || thread_id.len() > 128
@@ -105,6 +124,7 @@ pub struct Query {
 
 pub struct ActivityStore {
     conn: Mutex<Connection>,
+    read_conn: Mutex<Connection>,
     config: ActivityConfig,
     writes: AtomicUsize,
 }
@@ -200,8 +220,15 @@ impl ActivityStore {
              );
              CREATE INDEX IF NOT EXISTS idx_dashboard_expires ON dashboard_sessions(expires_ms);",
         )?;
+        let read_conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        read_conn.busy_timeout(Duration::from_secs(3))?;
+        read_conn.execute_batch("PRAGMA temp_store=MEMORY;")?;
         let store = Self {
             conn: Mutex::new(conn),
+            read_conn: Mutex::new(read_conn),
             config: config.clone(),
             writes: AtomicUsize::new(0),
         };
@@ -367,7 +394,7 @@ impl ActivityStore {
     }
 
     fn cleanup(&self) -> Result<()> {
-        let mut conn = self.conn.lock().unwrap();
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let tx = conn.transaction()?;
         let cutoff = now_ms() - (self.config.retention_days as i64) * 86_400_000;
         tx.execute("DELETE FROM calls WHERE started_ms < ?1", params![cutoff])?;
@@ -381,9 +408,9 @@ impl ActivityStore {
             params![self.config.max_calls as i64],
         )?;
         tx.execute(
-            "DELETE FROM sessions WHERE last_seen_ms < ?1 AND
-            NOT EXISTS (SELECT 1 FROM calls WHERE calls.session_key=sessions.session_key)",
-            params![cutoff],
+            "DELETE FROM sessions
+             WHERE NOT EXISTS (SELECT 1 FROM calls WHERE calls.session_key=sessions.session_key)",
+            [],
         )?;
         tx.commit()?;
         Ok(())
@@ -393,7 +420,7 @@ impl ActivityStore {
         if call_id <= 0 {
             return Ok(None);
         }
-        let conn = self.conn.lock().unwrap();
+        let conn = self.read_conn.lock().unwrap_or_else(|e| e.into_inner());
         match conn.query_row(
             "SELECT c.id, d.command_text, d.cwd, d.request_json, d.response_json,
                     d.request_truncated, d.response_truncated
@@ -426,23 +453,23 @@ impl ActivityStore {
         let limit = query.limit.unwrap_or(60).clamp(1, 200);
         let since = now_ms() - hours * 3_600_000;
         let mut where_parts = vec!["c.started_ms >= ?".to_string()];
-        let mut args = vec![SqlValue::Integer(since)];
+        let mut base_args = vec![SqlValue::Integer(since)];
         let clean = |v: Option<String>| {
             v.map(|s| s.chars().take(128).collect::<String>())
                 .filter(|s| !s.is_empty())
         };
         if let Some(client) = clean(query.client) {
             where_parts.push(format!("{CLIENT_SQL} = ?"));
-            args.push(SqlValue::Text(client));
+            base_args.push(SqlValue::Text(client));
         }
         if let Some(tool) = clean(query.tool) {
             where_parts.push("c.name = ?".into());
-            args.push(SqlValue::Text(tool));
+            base_args.push(SqlValue::Text(tool));
         }
         if let Some(status) = clean(query.status) {
             if status == "ok" || status == "error" {
                 where_parts.push("c.status = ?".into());
-                args.push(SqlValue::Text(status));
+                base_args.push(SqlValue::Text(status));
             }
         }
         if let Some(search) = clean(query.search) {
@@ -455,18 +482,31 @@ impl ActivityStore {
             );
             where_parts.push(format!("(c.name LIKE ? ESCAPE '\\' OR c.target LIKE ? ESCAPE '\\' OR {CLIENT_SQL} LIKE ? ESCAPE '\\' OR EXISTS (SELECT 1 FROM call_details d WHERE d.call_id = c.id AND (d.command_text LIKE ? ESCAPE '\\' OR d.request_json LIKE ? ESCAPE '\\')))"));
             for _ in 0..5 {
-                args.push(SqlValue::Text(value.clone()));
+                base_args.push(SqlValue::Text(value.clone()));
             }
         }
         let sessions_where = where_parts.join(" AND ");
-        let sessions_arg_count = args.len();
-        let where_sql = if let Some(session) = query.session.filter(|s| !s.is_empty()) {
-            args.push(SqlValue::Text(session));
-            format!("{sessions_where} AND c.session_key = ?")
+        let mut filtered_args = Vec::new();
+        let filtered_where = if let Some(session) = query.session.filter(|s| !s.is_empty()) {
+            filtered_args.push(SqlValue::Text(session));
+            "session_key = ?"
         } else {
-            sessions_where.clone()
+            "1 = 1"
         };
-        let conn = self.conn.lock().unwrap();
+
+        let mut conn = self.read_conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction()?;
+        tx.execute("DROP TABLE IF EXISTS temp._activity_filtered", [])?;
+        tx.execute(
+            &format!(
+                "CREATE TEMP TABLE _activity_filtered AS
+                 SELECT c.id, c.session_key, c.started_ms, c.duration_ms, c.kind, c.name, c.status,
+                        {CLIENT_SQL} AS client
+                 FROM calls c JOIN sessions s ON c.session_key=s.session_key
+                 WHERE {sessions_where}"
+            ),
+            params_from_iter(base_args.iter()),
+        )?;
 
         let (count, errors, distinct_sessions, distinct_clients, avg_ms): (
             i64,
@@ -474,15 +514,15 @@ impl ActivityStore {
             i64,
             i64,
             f64,
-        ) = conn.query_row(
+        ) = tx.query_row(
             &format!(
-                "SELECT COUNT(*), COALESCE(SUM(c.status='error'),0),
-                    COUNT(DISTINCT c.session_key), COUNT(DISTINCT {CLIENT_SQL}),
-                    COALESCE(AVG(c.duration_ms),0)
-                 FROM calls c JOIN sessions s ON c.session_key=s.session_key
-                 WHERE {where_sql}"
+                "SELECT COUNT(*), COALESCE(SUM(status='error'),0),
+                    COUNT(DISTINCT session_key), COUNT(DISTINCT client),
+                    COALESCE(AVG(duration_ms),0)
+                 FROM temp._activity_filtered
+                 WHERE {filtered_where}"
             ),
-            params_from_iter(args.iter()),
+            params_from_iter(filtered_args.iter()),
             |row| {
                 Ok((
                     row.get(0)?,
@@ -495,15 +535,15 @@ impl ActivityStore {
         )?;
 
         let p95_ms: Option<f64> = if count > 0 {
-            let mut percentile_args = args.clone();
+            let mut percentile_args = filtered_args.clone();
             percentile_args.push(SqlValue::Integer(
                 ((count as f64 * 0.95).ceil() as i64 - 1).max(0),
             ));
-            conn.query_row(
+            tx.query_row(
                 &format!(
-                    "SELECT c.duration_ms FROM calls c JOIN sessions s
-                    ON c.session_key=s.session_key WHERE {where_sql}
-                    ORDER BY c.duration_ms ASC LIMIT 1 OFFSET ?"
+                    "SELECT duration_ms FROM temp._activity_filtered
+                     WHERE {filtered_where}
+                     ORDER BY duration_ms ASC LIMIT 1 OFFSET ?"
                 ),
                 params_from_iter(percentile_args.iter()),
                 |row| row.get(0),
@@ -514,102 +554,120 @@ impl ActivityStore {
         };
 
         let mut top_tools = Vec::new();
-        let mut stmt = conn.prepare(&format!(
-            "SELECT c.name, c.kind, COUNT(*), COALESCE(SUM(c.status='error'),0)
-             FROM calls c JOIN sessions s ON c.session_key=s.session_key WHERE {where_sql}
-             AND c.kind='tool'
-             GROUP BY c.name,c.kind ORDER BY COUNT(*) DESC LIMIT 10"
-        ))?;
-        let rows = stmt.query_map(params_from_iter(args.iter()), |row| {
-            Ok(json!({
-                "name": row.get::<_,String>(0)?, "kind": row.get::<_,String>(1)?,
-                "count": row.get::<_,i64>(2)?, "errors": row.get::<_,i64>(3)?
-            }))
-        })?;
-        for row in rows {
-            top_tools.push(row?);
+        {
+            let mut stmt = tx.prepare(&format!(
+                "SELECT name, kind, COUNT(*), COALESCE(SUM(status='error'),0)
+                 FROM temp._activity_filtered
+                 WHERE {filtered_where} AND kind='tool'
+                 GROUP BY name, kind ORDER BY COUNT(*) DESC LIMIT 10"
+            ))?;
+            let rows = stmt.query_map(params_from_iter(filtered_args.iter()), |row| {
+                Ok(json!({
+                    "name": row.get::<_,String>(0)?, "kind": row.get::<_,String>(1)?,
+                    "count": row.get::<_,i64>(2)?, "errors": row.get::<_,i64>(3)?
+                }))
+            })?;
+            for row in rows {
+                top_tools.push(row?);
+            }
         }
 
         let mut trend = Vec::new();
-        let mut stmt = conn.prepare(&format!(
-            "SELECT CAST(c.started_ms / 3600000 AS INTEGER), COUNT(*),
-                COALESCE(SUM(c.status='error'),0)
-             FROM calls c JOIN sessions s ON c.session_key=s.session_key WHERE {where_sql}
-             GROUP BY 1 ORDER BY 1"
-        ))?;
-        for row in stmt.query_map(params_from_iter(args.iter()), |row| {
-            Ok(json!({
-                "hour": row.get::<_,i64>(0)?, "count": row.get::<_,i64>(1)?,
-                "errors": row.get::<_,i64>(2)?
-            }))
-        })? {
-            trend.push(row?);
+        {
+            let mut stmt = tx.prepare(&format!(
+                "SELECT CAST(started_ms / 3600000 AS INTEGER), COUNT(*),
+                    COALESCE(SUM(status='error'),0)
+                 FROM temp._activity_filtered
+                 WHERE {filtered_where}
+                 GROUP BY 1 ORDER BY 1"
+            ))?;
+            for row in stmt.query_map(params_from_iter(filtered_args.iter()), |row| {
+                Ok(json!({
+                    "hour": row.get::<_,i64>(0)?, "count": row.get::<_,i64>(1)?,
+                    "errors": row.get::<_,i64>(2)?
+                }))
+            })? {
+                trend.push(row?);
+            }
         }
 
         let mut sessions = Vec::new();
-        let mut stmt = conn.prepare(&format!(
-            "SELECT s.session_key,s.grouping,s.transport,s.session_id,
-                s.client_name,s.client_version,s.oauth_client_name,s.user_agent,
-                s.first_seen_ms,s.last_seen_ms,s.ended_ms,COUNT(*),
-                COALESCE(SUM(c.status='error'),0),MAX(c.started_ms),{CLIENT_SQL}
-             FROM calls c JOIN sessions s ON c.session_key=s.session_key WHERE {sessions_where}
-             GROUP BY s.session_key ORDER BY MAX(c.started_ms) DESC LIMIT 100"
-        ))?;
-        for row in stmt.query_map(params_from_iter(&args[..sessions_arg_count]), |r| {
-            Ok(json!({
-                "key": r.get::<_,String>(0)?, "grouping": r.get::<_,String>(1)?,
-                "transport": r.get::<_,String>(2)?, "session_id": r.get::<_,Option<String>>(3)?,
-                "client_name": r.get::<_,Option<String>>(4)?,
-                "client_version": r.get::<_,Option<String>>(5)?,
-                "oauth_client_name": r.get::<_,Option<String>>(6)?,
-                "user_agent": r.get::<_,Option<String>>(7)?,
-                "first_seen_ms": r.get::<_,i64>(8)?,
-                "last_seen_ms": r.get::<_,i64>(9)?,
-                "ended_ms": r.get::<_,Option<i64>>(10)?,
-                "count": r.get::<_,i64>(11)?, "errors": r.get::<_,i64>(12)?,
-                "last_call_ms": r.get::<_,i64>(13)?, "client": r.get::<_,String>(14)?
-            }))
-        })? {
-            sessions.push(row?);
+        {
+            let mut stmt = tx.prepare(
+                "SELECT s.session_key,s.grouping,s.transport,s.session_id,
+                    s.client_name,s.client_version,s.oauth_client_name,s.user_agent,
+                    s.first_seen_ms,s.last_seen_ms,s.ended_ms,COUNT(*),
+                    COALESCE(SUM(f.status='error'),0),MAX(f.started_ms),MIN(f.client)
+                 FROM temp._activity_filtered f JOIN sessions s ON f.session_key=s.session_key
+                 GROUP BY s.session_key ORDER BY MAX(f.started_ms) DESC LIMIT 100",
+            )?;
+            for row in stmt.query_map([], |r| {
+                Ok(json!({
+                    "key": r.get::<_,String>(0)?, "grouping": r.get::<_,String>(1)?,
+                    "transport": r.get::<_,String>(2)?, "session_id": r.get::<_,Option<String>>(3)?,
+                    "client_name": r.get::<_,Option<String>>(4)?,
+                    "client_version": r.get::<_,Option<String>>(5)?,
+                    "oauth_client_name": r.get::<_,Option<String>>(6)?,
+                    "user_agent": r.get::<_,Option<String>>(7)?,
+                    "first_seen_ms": r.get::<_,i64>(8)?,
+                    "last_seen_ms": r.get::<_,i64>(9)?,
+                    "ended_ms": r.get::<_,Option<i64>>(10)?,
+                    "count": r.get::<_,i64>(11)?, "errors": r.get::<_,i64>(12)?,
+                    "last_call_ms": r.get::<_,i64>(13)?, "client": r.get::<_,String>(14)?
+                }))
+            })? {
+                sessions.push(row?);
+            }
         }
 
-        let mut call_args = args.clone();
-        let mut call_where = where_sql;
+        let mut call_args = filtered_args;
+        let mut call_where = filtered_where.to_string();
         if let Some(before) = query.before.filter(|id| *id > 0) {
-            call_where.push_str(" AND c.id < ?");
+            call_where.push_str(" AND id < ?");
             call_args.push(SqlValue::Integer(before));
         }
         call_args.push(SqlValue::Integer(limit as i64 + 1));
         let mut calls = Vec::new();
-        let mut stmt = conn.prepare(&format!(
-            "SELECT c.id,c.started_ms,c.duration_ms,c.kind,c.name,c.status,
-                c.target,c.argument_keys,c.rpc_error_code,s.session_key,s.grouping,
-                s.transport,{CLIENT_SQL},s.client_version,
-                SUBSTR(d.command_text,1,240),d.cwd,(d.call_id IS NOT NULL),s.session_id
-             FROM calls c JOIN sessions s ON c.session_key=s.session_key
-             LEFT JOIN call_details d ON d.call_id=c.id
-             WHERE {call_where} ORDER BY c.id DESC LIMIT ?"
-        ))?;
-        for row in stmt.query_map(params_from_iter(call_args.iter()), |r| {
-            let keys: String = r.get(7)?;
-            Ok(json!({
-                "id": r.get::<_,i64>(0)?, "started_ms": r.get::<_,i64>(1)?,
-                "duration_ms": r.get::<_,f64>(2)?, "kind": r.get::<_,String>(3)?,
-                "name": r.get::<_,String>(4)?, "status": r.get::<_,String>(5)?,
-                "target": r.get::<_,Option<String>>(6)?,
-                "argument_keys": serde_json::from_str::<Value>(&keys).unwrap_or(json!([])),
-                "rpc_error_code": r.get::<_,Option<i64>>(8)?,
-                "session_key": r.get::<_,String>(9)?,
-                "grouping": r.get::<_,String>(10)?, "transport": r.get::<_,String>(11)?,
-                "client": r.get::<_,String>(12)?, "client_version": r.get::<_,Option<String>>(13)?,
-                "command_preview": r.get::<_,Option<String>>(14)?,
-                "cwd": r.get::<_,Option<String>>(15)?,
-                "has_details": r.get::<_,bool>(16)?,
-                "session_id": r.get::<_,Option<String>>(17)?
-            }))
-        })? {
-            calls.push(row?);
+        {
+            let mut stmt = tx.prepare(&format!(
+                "SELECT c.id,c.started_ms,c.duration_ms,c.kind,c.name,c.status,
+                    c.target,c.argument_keys,c.rpc_error_code,s.session_key,s.grouping,
+                    s.transport,page.client,s.client_version,
+                    SUBSTR(d.command_text,1,240),d.cwd,(d.call_id IS NOT NULL),s.session_id
+                 FROM (
+                    SELECT id, client FROM temp._activity_filtered
+                    WHERE {call_where}
+                    ORDER BY id DESC LIMIT ?
+                 ) page
+                 JOIN calls c ON c.id=page.id
+                 JOIN sessions s ON c.session_key=s.session_key
+                 LEFT JOIN call_details d ON d.call_id=c.id
+                 ORDER BY c.id DESC"
+            ))?;
+            for row in stmt.query_map(params_from_iter(call_args.iter()), |r| {
+                let keys: String = r.get(7)?;
+                Ok(json!({
+                    "id": r.get::<_,i64>(0)?, "started_ms": r.get::<_,i64>(1)?,
+                    "duration_ms": r.get::<_,f64>(2)?, "kind": r.get::<_,String>(3)?,
+                    "name": r.get::<_,String>(4)?, "status": r.get::<_,String>(5)?,
+                    "target": r.get::<_,Option<String>>(6)?,
+                    "argument_keys": serde_json::from_str::<Value>(&keys).unwrap_or(json!([])),
+                    "rpc_error_code": r.get::<_,Option<i64>>(8)?,
+                    "session_key": r.get::<_,String>(9)?,
+                    "grouping": r.get::<_,String>(10)?, "transport": r.get::<_,String>(11)?,
+                    "client": r.get::<_,String>(12)?, "client_version": r.get::<_,Option<String>>(13)?,
+                    "command_preview": r.get::<_,Option<String>>(14)?,
+                    "cwd": r.get::<_,Option<String>>(15)?,
+                    "has_details": r.get::<_,bool>(16)?,
+                    "session_id": r.get::<_,Option<String>>(17)?
+                }))
+            })? {
+                calls.push(row?);
+            }
         }
+        tx.execute("DROP TABLE IF EXISTS temp._activity_filtered", [])?;
+        tx.commit()?;
+
         let has_more = calls.len() > limit;
         if has_more {
             calls.pop();
@@ -894,5 +952,76 @@ mod tests {
             store.query(Query::default()).unwrap()["summary"]["count"],
             2
         );
+        // Sessions whose calls were all pruned by max_calls must also be removed.
+        let remaining_sessions: i64 = store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM sessions", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(remaining_sessions, 2);
+    }
+
+    #[test]
+    fn materialized_read_only_query_supports_session_filter_and_concurrent_reads_while_writer_locked(
+    ) {
+        let (_dir, store) = store();
+        let now = now_ms();
+        let c1 = Caller::from_scoped_session("sess-1", "oauth-grant:g1");
+        let c2 = Caller::from_scoped_session("sess-2", "oauth-grant:g2");
+        assert_ne!(c1.key, c2.key);
+
+        store
+            .record(Event {
+                caller: c1.clone(),
+                started_ms: now - 1000,
+                duration_ms: 15.0,
+                kind: "tool",
+                name: "exec".into(),
+                status: "ok",
+                target: Some("local".into()),
+                argument_keys: vec!["command".into()],
+                rpc_error_code: None,
+                details: Some(CallDetails::from_arguments(
+                    "exec",
+                    Some(&json!({"command": "echo needle-alpha"})),
+                )),
+            })
+            .unwrap();
+        store
+            .record(Event {
+                caller: c2,
+                started_ms: now,
+                duration_ms: 80.0,
+                kind: "tool",
+                name: "exec".into(),
+                status: "error",
+                target: Some("local".into()),
+                argument_keys: vec!["command".into()],
+                rpc_error_code: Some(-32000),
+                details: Some(CallDetails::from_arguments(
+                    "exec",
+                    Some(&json!({"command": "echo needle-beta"})),
+                )),
+            })
+            .unwrap();
+
+        // Hold the write connection mutex to prove query() and call_details() use the independent
+        // read-only WAL connection and never deadlock/block on the writer lock.
+        let _write_guard = store.conn.lock().unwrap();
+        let filtered = store
+            .query(Query {
+                search: Some("needle".into()),
+                session: Some(c1.key.clone()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(filtered["summary"]["count"], 1);
+        assert_eq!(filtered["summary"]["errors"], 0);
+        // Sidebar sessions list still reflects all sessions matching the search before session filter.
+        assert_eq!(filtered["sessions"].as_array().unwrap().len(), 2);
+        let call_id = filtered["calls"][0]["id"].as_i64().unwrap();
+        let detail = store.call_details(call_id).unwrap().unwrap();
+        assert_eq!(detail["command"], "echo needle-alpha");
     }
 }

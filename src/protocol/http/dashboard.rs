@@ -1,4 +1,4 @@
-use super::form;
+use super::{client_ip, form, header_value, public_base_url, request_from_trusted_proxy};
 use crate::{
     core::{
         activity::Query,
@@ -7,12 +7,15 @@ use crate::{
         state::AppState,
         util::constant_time_eq,
     },
-    protocol::{html::escape, oauth_page},
+    protocol::{
+        html::{escape, render_template},
+        oauth_page,
+    },
 };
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     io::Read,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Arc, Mutex, MutexGuard, OnceLock},
     time::{Duration, Instant},
 };
 use tiny_http::{Header, Method, Request, Response, StatusCode};
@@ -28,8 +31,9 @@ const COOKIE_LIFETIME_SECS: u64 = 12 * 60 * 60;
 const MAX_LOGIN_BODY: u64 = 4096;
 const MAX_FAILED_PER_WINDOW: usize = 12;
 const FAILURE_WINDOW: Duration = Duration::from_secs(5 * 60);
+const MAX_TRACKED_LOGIN_IPS: usize = 4096;
 
-static FAILED_LOGINS: OnceLock<Mutex<HashMap<String, (Instant, usize)>>> = OnceLock::new();
+static FAILED_LOGINS: OnceLock<Mutex<HashMap<String, VecDeque<Instant>>>> = OnceLock::new();
 
 pub(super) fn handle(
     state: Arc<AppState>,
@@ -57,6 +61,15 @@ pub(super) fn handle(
     };
 
     if method == Method::Post && path == "/dashboard/login" {
+        if !verify_same_origin(&state, &request) {
+            return respond(
+                request,
+                403,
+                "application/json",
+                br#"{"error":"cross-origin request rejected"}"#.to_vec(),
+                false,
+            );
+        }
         let mut body = Vec::new();
         request
             .as_reader()
@@ -71,10 +84,7 @@ pub(super) fn handle(
                 false,
             );
         }
-        let ip = request
-            .remote_addr()
-            .map(|addr| addr.ip().to_string())
-            .unwrap_or_else(|| "unknown".to_string());
+        let ip = client_ip(&state, &request);
         if is_rate_limited(&ip) {
             return login_page(
                 request,
@@ -131,6 +141,15 @@ pub(super) fn handle(
         );
     }
     if method == Method::Post && path == "/dashboard/logout" {
+        if !verify_same_origin(&state, &request) {
+            return respond(
+                request,
+                403,
+                "application/json",
+                br#"{"error":"cross-origin request rejected"}"#.to_vec(),
+                false,
+            );
+        }
         if let Some(token) = session_token {
             store.revoke_dashboard_session(&token)?;
         }
@@ -302,44 +321,140 @@ fn dashboard_password(config: &Config) -> Option<&str> {
     })
 }
 
-fn failed_logins() -> &'static Mutex<HashMap<String, (Instant, usize)>> {
+fn failed_logins() -> &'static Mutex<HashMap<String, VecDeque<Instant>>> {
     FAILED_LOGINS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+fn lock_failed_logins() -> MutexGuard<'static, HashMap<String, VecDeque<Instant>>> {
+    failed_logins()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn prune_login_attempts(attempts: &mut HashMap<String, VecDeque<Instant>>, now: Instant) {
+    attempts.retain(|_, timestamps| {
+        while let Some(&oldest) = timestamps.front() {
+            if now.saturating_duration_since(oldest) >= FAILURE_WINDOW {
+                timestamps.pop_front();
+            } else {
+                break;
+            }
+        }
+        !timestamps.is_empty()
+    });
+}
+
 fn is_rate_limited(ip: &str) -> bool {
-    let mut attempts = failed_logins().lock().unwrap();
+    let mut attempts = lock_failed_logins();
     is_rate_limited_at(&mut attempts, ip, Instant::now())
 }
 
 fn is_rate_limited_at(
-    attempts: &mut HashMap<String, (Instant, usize)>,
+    attempts: &mut HashMap<String, VecDeque<Instant>>,
     ip: &str,
     now: Instant,
 ) -> bool {
-    attempts.retain(|_, (start, _)| now.saturating_duration_since(*start) < FAILURE_WINDOW);
+    prune_login_attempts(attempts, now);
     attempts
         .get(ip)
-        .is_some_and(|(_, count)| *count >= MAX_FAILED_PER_WINDOW)
+        .is_some_and(|timestamps| timestamps.len() >= MAX_FAILED_PER_WINDOW)
 }
 
 fn record_failed_attempt(ip: &str) -> bool {
-    let mut attempts = failed_logins().lock().unwrap();
-    record_failed_attempt_at(&mut attempts, ip, Instant::now())
+    let mut attempts = lock_failed_logins();
+    record_failed_attempt_at(&mut attempts, ip, Instant::now(), MAX_TRACKED_LOGIN_IPS)
 }
 
 fn record_failed_attempt_at(
-    attempts: &mut HashMap<String, (Instant, usize)>,
+    attempts: &mut HashMap<String, VecDeque<Instant>>,
     ip: &str,
     now: Instant,
+    max_tracked_ips: usize,
 ) -> bool {
-    attempts.retain(|_, (start, _)| now.saturating_duration_since(*start) < FAILURE_WINDOW);
-    let entry = attempts.entry(ip.to_string()).or_insert((now, 0));
-    entry.1 += 1;
-    entry.1 >= MAX_FAILED_PER_WINDOW
+    prune_login_attempts(attempts, now);
+    if !attempts.contains_key(ip) && attempts.len() >= max_tracked_ips {
+        if let Some(evict_ip) = attempts
+            .iter()
+            .min_by_key(|(_, timestamps)| timestamps.back().copied())
+            .map(|(tracked_ip, _)| tracked_ip.clone())
+        {
+            attempts.remove(&evict_ip);
+        }
+    }
+    let entry = attempts.entry(ip.to_string()).or_default();
+    entry.push_back(now);
+    entry.len() >= MAX_FAILED_PER_WINDOW
 }
 
 fn clear_failed_attempts(ip: &str) {
-    failed_logins().lock().unwrap().remove(ip);
+    lock_failed_logins().remove(ip);
+}
+
+fn parse_origin_tuple(raw: &str) -> Option<(String, String, u16)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("null") {
+        return None;
+    }
+    let parsed = reqwest::Url::parse(trimmed).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || !matches!(parsed.path(), "" | "/")
+    {
+        return None;
+    }
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    let port = parsed.port_or_known_default()?;
+    Some((parsed.scheme().to_string(), host, port))
+}
+
+fn verify_same_origin(state: &AppState, request: &Request) -> bool {
+    let sec_fetch_site = header_value(request, "sec-fetch-site");
+    let origin = header_value(request, "origin");
+
+    if sec_fetch_site.is_none() && origin.is_none() {
+        return false;
+    }
+
+    if let Some(site) = sec_fetch_site {
+        if !site.trim().eq_ignore_ascii_case("same-origin") {
+            return false;
+        }
+    }
+
+    if let Some(origin_header) = origin {
+        let Some(actual) = parse_origin_tuple(origin_header) else {
+            return false;
+        };
+        let base_url = public_base_url(state, request);
+        let Some(expected) = parse_origin_tuple(&base_url) else {
+            return false;
+        };
+        if actual == expected {
+            return true;
+        }
+        // When serving plain HTTP directly without public_base_url or a trusted proxy
+        // specifying X-Forwarded-Proto, public_base_url() defaults non-loopback hosts to
+        // https; allow matching http://<same host:port> on direct plain-HTTP connections.
+        let allow_direct_http_scheme = state.config.server.public_base_url.is_none()
+            && !(request_from_trusted_proxy(state, request)
+                && header_value(request, "x-forwarded-proto").is_some());
+        if allow_direct_http_scheme
+            && actual.0 == "http"
+            && actual.1 == expected.1
+            && (actual.2 == expected.2
+                || (expected.0 == "https" && expected.2 == 443 && actual.2 == 80))
+        {
+            return true;
+        }
+        return false;
+    }
+
+    true
 }
 
 fn browser_cookie(request: &Request) -> Option<String> {
@@ -383,7 +498,7 @@ fn cookie_header(token: &str, config: &Config) -> String {
     format!("{COOKIE_NAME}={token}; Path=/dashboard; HttpOnly; SameSite=Strict; Max-Age={lifetime}{secure}")
 }
 
-fn login_page(request: Request, name: &str, error: Option<&str>, status: u16) -> Result<()> {
+fn render_login_html(name: &str, error: Option<&str>) -> String {
     let error_block = error
         .map(|error| {
             format!(
@@ -392,14 +507,21 @@ fn login_page(request: Request, name: &str, error: Option<&str>, status: u16) ->
             )
         })
         .unwrap_or_default();
-    let html = LOGIN
-        .replace("@@SERVER_NAME@@", &escape(name))
-        .replace("@@AUTH_STYLES@@", oauth_page::shared_auth_styles())
-        .replace("@@ERROR_BLOCK@@", &error_block)
-        .replace(
-            "@@ARIA_INVALID@@",
-            if error.is_some() { "true" } else { "false" },
-        );
+    let escaped_name = escape(name);
+    let aria_invalid = if error.is_some() { "true" } else { "false" };
+    render_template(
+        LOGIN,
+        &[
+            ("@@SERVER_NAME@@", &escaped_name),
+            ("@@AUTH_STYLES@@", oauth_page::shared_auth_styles()),
+            ("@@ERROR_BLOCK@@", &error_block),
+            ("@@ARIA_INVALID@@", aria_invalid),
+        ],
+    )
+}
+
+fn login_page(request: Request, name: &str, error: Option<&str>, status: u16) -> Result<()> {
+    let html = render_login_html(name, error);
     respond(
         request,
         status,
@@ -504,32 +626,95 @@ mod tests {
         assert!(cookie_header("", &config).contains("Max-Age=0"));
     }
 
+    fn dashboard_http_test_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     #[test]
-    fn login_rate_limit_blocks_after_threshold_isolates_ips_and_expires() {
-        let mut attempts = HashMap::new();
+    fn login_page_resists_second_order_template_injection() {
+        let html = render_login_html("Srv @@AUTH_STYLES@@ @@ERROR_BLOCK@@", Some("错误"));
+        assert!(!html.contains("@@AUTH_STYLES@@"));
+        assert!(!html.contains("@@ERROR_BLOCK@@"));
+        assert!(!html.contains("@@ARIA_INVALID@@"));
+        assert_eq!(html.matches(r#"role="alert""#).count(), 1);
+    }
+
+    #[test]
+    fn login_rate_limit_sliding_window_bounds_table_and_expires() {
+        let mut attempts: HashMap<String, VecDeque<Instant>> = HashMap::new();
         let start = Instant::now();
 
         for i in 1..MAX_FAILED_PER_WINDOW {
             assert!(
-                !record_failed_attempt_at(&mut attempts, "192.0.2.1", start),
+                !record_failed_attempt_at(
+                    &mut attempts,
+                    "192.0.2.1",
+                    start + Duration::from_secs(i as u64),
+                    100
+                ),
                 "attempt {i} should not be rate limited yet"
             );
-            assert!(!is_rate_limited_at(&mut attempts, "192.0.2.1", start));
+            assert!(!is_rate_limited_at(
+                &mut attempts,
+                "192.0.2.1",
+                start + Duration::from_secs(i as u64)
+            ));
         }
 
-        assert!(record_failed_attempt_at(&mut attempts, "192.0.2.1", start));
-        assert!(is_rate_limited_at(&mut attempts, "192.0.2.1", start));
+        assert!(record_failed_attempt_at(
+            &mut attempts,
+            "192.0.2.1",
+            start + Duration::from_secs(20),
+            100
+        ));
+        assert!(is_rate_limited_at(
+            &mut attempts,
+            "192.0.2.1",
+            start + Duration::from_secs(20)
+        ));
         // Different IP is completely unaffected.
-        assert!(!is_rate_limited_at(&mut attempts, "192.0.2.2", start));
+        assert!(!is_rate_limited_at(
+            &mut attempts,
+            "192.0.2.2",
+            start + Duration::from_secs(20)
+        ));
 
-        // Window expiry clears the blocked IP automatically.
-        let after_window = start + FAILURE_WINDOW;
+        // Sliding window: once the earliest failure expires, IP drops below threshold.
         assert!(!is_rate_limited_at(
             &mut attempts,
             "192.0.2.1",
-            after_window
+            start + Duration::from_secs(1) + FAILURE_WINDOW
+        ));
+        // Once all attempts expire, the map is cleaned up.
+        assert!(!is_rate_limited_at(
+            &mut attempts,
+            "192.0.2.1",
+            start + Duration::from_secs(20) + FAILURE_WINDOW
         ));
         assert!(attempts.is_empty());
+
+        // Bounded tracking table evicts oldest entry when capacity is reached.
+        let mut bounded: HashMap<String, VecDeque<Instant>> = HashMap::new();
+        record_failed_attempt_at(&mut bounded, "198.51.100.1", start, 2);
+        record_failed_attempt_at(
+            &mut bounded,
+            "198.51.100.2",
+            start + Duration::from_secs(1),
+            2,
+        );
+        record_failed_attempt_at(
+            &mut bounded,
+            "198.51.100.3",
+            start + Duration::from_secs(2),
+            2,
+        );
+        assert_eq!(bounded.len(), 2);
+        assert!(!bounded.contains_key("198.51.100.1"));
+        assert!(bounded.contains_key("198.51.100.2"));
+        assert!(bounded.contains_key("198.51.100.3"));
     }
 
     #[test]
@@ -541,6 +726,8 @@ mod tests {
         };
         use tempfile::tempdir;
         use tiny_http::Server;
+
+        let _test_lock = dashboard_http_test_lock();
 
         struct FailedLoginGuard(&'static [&'static str]);
         impl Drop for FailedLoginGuard {
@@ -589,7 +776,7 @@ mod tests {
             let body = format!("password={password}");
             let mut stream = TcpStream::connect(addr).expect("connect to dashboard test server");
             let req = format!(
-                "POST /dashboard/login HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                "POST /dashboard/login HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nSec-Fetch-Site: same-origin\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             );
             stream.write_all(req.as_bytes()).expect("write request");
@@ -624,7 +811,7 @@ mod tests {
             "expected session cookie, got: {valid_login}"
         );
         // Successful login cleared 127.0.0.1 failures while leaving the other IP limited.
-        assert!(!failed_logins().lock().unwrap().contains_key("127.0.0.1"));
+        assert!(!lock_failed_logins().contains_key("127.0.0.1"));
         assert!(is_rate_limited("198.51.100.10"));
 
         // Exhaust the failure threshold for 127.0.0.1.
@@ -661,5 +848,144 @@ mod tests {
         );
 
         worker.join().expect("server thread completes cleanly");
+    }
+
+    #[test]
+    fn dashboard_login_and_logout_enforce_same_origin_and_trusted_proxy_ip_isolation() {
+        use std::{
+            io::{Read, Write},
+            net::TcpStream,
+            thread,
+        };
+        use tempfile::tempdir;
+        use tiny_http::Server;
+
+        let _test_lock = dashboard_http_test_lock();
+        clear_failed_attempts("203.0.113.10");
+        clear_failed_attempts("203.0.113.11");
+
+        let temp = tempdir().expect("temporary directory");
+        let mut config = Config::default();
+        config.server.runtime_dir = temp.path().join("runtime");
+        config.server.oauth_state_file = None;
+        config.server.trusted_proxies = vec!["127.0.0.1".to_string()];
+        config.activity.enabled = true;
+        config.activity.database_path = temp.path().join("activity/calls.sqlite3");
+        config.activity.dashboard_password = Some("dash-pass".into());
+        let state = Arc::new(AppState::new(config).expect("state initializes"));
+
+        let server = Server::http("127.0.0.1:0").expect("bind ephemeral port");
+        let addr = server.server_addr().to_ip().expect("tcp address");
+        let paths = [
+            "/dashboard/login",  // 1: missing Origin & Sec-Fetch-Site -> 403
+            "/dashboard/login",  // 2: cross-origin Origin -> 403
+            "/dashboard/login",  // 3: Sec-Fetch-Site: cross-site -> 403
+            "/dashboard/login",  // 4: client A valid login via trusted proxy -> 303
+            "/dashboard/logout", // 5: cross-site logout -> 403 (session kept!)
+            "/dashboard/logout", // 6: same-origin logout -> 303 (session revoked!)
+            "/dashboard/login",  // 7: client B still allowed even if client A is rate-limited
+        ];
+        let server_state = Arc::clone(&state);
+        let worker = thread::spawn(move || {
+            for path in paths {
+                let request = server.recv().expect("incoming request");
+                handle(Arc::clone(&server_state), request, Method::Post, path)
+                    .expect("dashboard handler responds");
+            }
+        });
+
+        let send = |raw: String| -> String {
+            let mut stream = TcpStream::connect(addr).expect("connect");
+            stream.write_all(raw.as_bytes()).expect("write");
+            stream.flush().expect("flush");
+            let mut resp = String::new();
+            stream.read_to_string(&mut resp).expect("read");
+            resp
+        };
+
+        let body = "password=dash-pass";
+        // 1. Missing both headers -> 403
+        let r1 = send(format!(
+            "POST /dashboard/login HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ));
+        assert!(r1.starts_with("HTTP/1.1 403"), "got: {r1}");
+
+        // 2. Cross-origin Origin -> 403
+        let r2 = send(format!(
+            "POST /dashboard/login HTTP/1.1\r\nHost: {addr}\r\nOrigin: https://evil.example\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ));
+        assert!(r2.starts_with("HTTP/1.1 403"), "got: {r2}");
+
+        // 3. Cross-site Sec-Fetch-Site -> 403
+        let r3 = send(format!(
+            "POST /dashboard/login HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nSec-Fetch-Site: cross-site\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ));
+        assert!(r3.starts_with("HTTP/1.1 403"), "got: {r3}");
+
+        // 4. Valid same-origin login from client A (203.0.113.10) behind trusted proxy 127.0.0.1
+        let r4 = send(format!(
+            "POST /dashboard/login HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nSec-Fetch-Site: same-origin\r\nX-Forwarded-For: 198.51.100.99, 203.0.113.10\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ));
+        assert!(r4.starts_with("HTTP/1.1 303"), "got: {r4}");
+        let cookie_token = r4
+            .lines()
+            .find_map(|line| {
+                let lower = line.to_ascii_lowercase();
+                if lower.starts_with("set-cookie:") {
+                    line.split("target_ops_dashboard=")
+                        .nth(1)
+                        .and_then(|rest| rest.split(';').next())
+                        .map(str::to_string)
+                } else {
+                    None
+                }
+            })
+            .expect("session cookie returned");
+
+        // 5. Cross-origin logout must return 403 and NOT revoke session.
+        let r5 = send(format!(
+            "POST /dashboard/logout HTTP/1.1\r\nHost: {addr}\r\nOrigin: https://evil.example\r\nCookie: {COOKIE_NAME}={cookie_token}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        ));
+        assert!(r5.starts_with("HTTP/1.1 403"), "got: {r5}");
+        assert!(state
+            .activity
+            .as_ref()
+            .unwrap()
+            .dashboard_session_valid(&cookie_token, "dash-pass")
+            .unwrap());
+
+        // 6. Same-origin logout revokes session.
+        let r6 = send(format!(
+            "POST /dashboard/logout HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nSec-Fetch-Site: same-origin\r\nCookie: {COOKIE_NAME}={cookie_token}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        ));
+        assert!(r6.starts_with("HTTP/1.1 303"), "got: {r6}");
+        assert!(!state
+            .activity
+            .as_ref()
+            .unwrap()
+            .dashboard_session_valid(&cookie_token, "dash-pass")
+            .unwrap());
+
+        // 7. Rate-limit client A (203.0.113.10); client B (203.0.113.11) behind same trusted proxy must still log in.
+        for _ in 0..MAX_FAILED_PER_WINDOW {
+            record_failed_attempt("203.0.113.10");
+        }
+        assert!(is_rate_limited("203.0.113.10"));
+        let r7 = send(format!(
+            "POST /dashboard/login HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nSec-Fetch-Site: same-origin\r\nX-Forwarded-For: 203.0.113.11\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ));
+        assert!(
+            r7.starts_with("HTTP/1.1 303"),
+            "client B should not be locked by client A: {r7}"
+        );
+
+        clear_failed_attempts("203.0.113.10");
+        clear_failed_attempts("203.0.113.11");
+        worker.join().expect("server thread completes");
     }
 }

@@ -15,10 +15,77 @@ use crate::{
 use serde::Serialize;
 use serde_json::Value;
 use std::{
+    collections::HashMap,
     str::FromStr,
     sync::{Arc, Mutex, OnceLock},
     time::SystemTime,
 };
+
+const MAX_TRACKED_MCP_SESSIONS: usize = 4096;
+
+#[derive(Debug, Default)]
+pub struct McpSessionRegistry {
+    inner: Mutex<McpSessionStore>,
+}
+
+#[derive(Debug, Default)]
+struct McpSessionStore {
+    sessions: HashMap<String, (String, u64)>,
+    next_seq: u64,
+}
+
+impl McpSessionRegistry {
+    pub fn bind(&self, session_id: String, owner_key: String) {
+        let mut store = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        store.next_seq = store.next_seq.saturating_add(1);
+        let seq = store.next_seq;
+        if !store.sessions.contains_key(&session_id)
+            && store.sessions.len() >= MAX_TRACKED_MCP_SESSIONS
+        {
+            if let Some(oldest_id) = store
+                .sessions
+                .iter()
+                .min_by_key(|(_, (_, s))| *s)
+                .map(|(id, _)| id.clone())
+            {
+                store.sessions.remove(&oldest_id);
+            }
+        }
+        store.sessions.insert(session_id, (owner_key, seq));
+    }
+
+    pub fn check_owner(&self, session_id: &str, owner_key: &str) -> std::result::Result<(), ()> {
+        let mut store = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let next_seq = store.next_seq.saturating_add(1);
+        let mut updated = false;
+        if let Some((owner, seq)) = store.sessions.get_mut(session_id) {
+            if owner != owner_key {
+                return Err(());
+            }
+            *seq = next_seq;
+            updated = true;
+        }
+        if updated {
+            store.next_seq = next_seq;
+        }
+        Ok(())
+    }
+
+    pub fn remove_for_owner(
+        &self,
+        session_id: &str,
+        owner_key: &str,
+    ) -> std::result::Result<(), ()> {
+        let mut store = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((owner, _)) = store.sessions.get(session_id) {
+            if owner != owner_key {
+                return Err(());
+            }
+            store.sessions.remove(session_id);
+        }
+        Ok(())
+    }
+}
 
 pub struct AppState {
     pub config: Config,
@@ -31,6 +98,7 @@ pub struct AppState {
     pub backups: Arc<FileBackupStore>,
     pub activity: Option<ActivityStore>,
     pub oauth: Mutex<OAuthState>,
+    pub mcp_sessions: McpSessionRegistry,
     // Tool descriptors and discovery instructions are fixed by the loaded config.
     // Keep them across transient HTTP client connections, not within a MCP session.
     pub(crate) mcp_discovery_cache: OnceLock<Value>,
@@ -95,6 +163,7 @@ impl AppState {
             backups,
             activity,
             oauth: Mutex::new(OAuthState::load(config.server.oauth_state_file.clone())?),
+            mcp_sessions: McpSessionRegistry::default(),
             config,
             active_target: Mutex::new(None),
             mcp_discovery_cache: OnceLock::new(),

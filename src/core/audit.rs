@@ -21,11 +21,12 @@ impl CallDetails {
         let mut trimmed = false;
         let command = args
             .and_then(|args| command_text(tool, args))
+            .map(|command| redact_sensitive_text(&command))
             .map(|command| trim_text(&command, COMMAND_LIMIT, &mut trimmed));
         let cwd = args
             .and_then(|args| args.get("cwd"))
             .and_then(Value::as_str)
-            .map(str::to_string);
+            .map(redact_sensitive_text);
         let request_json = args
             .map(|args| encode_snapshot(args, &mut trimmed))
             .unwrap_or_else(|| "{}".to_string());
@@ -136,11 +137,16 @@ fn secret_field(name: &str) -> bool {
             | "passwd"
             | "passphrase"
             | "authorization"
+            | "proxy_authorization"
             | "cookie"
+            | "set_cookie"
             | "access_token"
             | "refresh_token"
             | "bearer_token"
             | "api_key"
+            | "x_api_key"
+            | "x_auth_token"
+            | "auth_token"
             | "private_key"
             | "client_secret"
             | "id_token"
@@ -148,9 +154,208 @@ fn secret_field(name: &str) -> bool {
             | "token"
             | "ssh_private_key"
             | "secret"
+            | "signing_key"
+            | "encryption_key"
     ) || key.ends_with("_password")
+        || key.ends_with("_passwd")
+        || key.ends_with("_passphrase")
         || key.ends_with("_token")
         || key.ends_with("_api_key")
+        || key.ends_with("_secret")
+        || key.ends_with("_secret_key")
+        || key.ends_with("_private_key")
+        || key.ends_with("_cookie")
+}
+
+fn url_field(name: &str) -> bool {
+    let key = name.to_ascii_lowercase().replace('-', "_");
+    matches!(key.as_str(), "url" | "download_url" | "uri")
+        || key.ends_with("_url")
+        || key.ends_with("_uri")
+}
+
+fn redact_download_paths(text: &str) -> String {
+    const NEEDLE: &[u8] = b"/downloads/";
+    let bytes = text.as_bytes();
+    if bytes.len() < NEEDLE.len() + 64 {
+        return text.to_string();
+    }
+
+    let mut out = String::with_capacity(text.len());
+    let mut pos = 0;
+    let mut changed = false;
+    while pos + NEEDLE.len() + 64 <= bytes.len() {
+        if bytes[pos..pos + NEEDLE.len()].eq_ignore_ascii_case(NEEDLE) {
+            let token_start = pos + NEEDLE.len();
+            let token_end = token_start + 64;
+            let exact_64_hex = bytes[token_start..token_end]
+                .iter()
+                .all(u8::is_ascii_hexdigit)
+                && bytes
+                    .get(token_end)
+                    .is_none_or(|next| !next.is_ascii_hexdigit());
+            if exact_64_hex {
+                out.push_str(&text[pos..token_start]);
+                out.push_str("[REDACTED]");
+                pos = token_end;
+                changed = true;
+                continue;
+            }
+        }
+        let ch = text[pos..].chars().next().expect("valid char boundary");
+        out.push(ch);
+        pos += ch.len_utf8();
+    }
+    if !changed {
+        return text.to_string();
+    }
+    out.push_str(&text[pos..]);
+    out
+}
+
+fn sanitize_parsed_url(raw: &str, any_scheme: bool) -> Option<String> {
+    let parsed = reqwest::Url::parse(raw).ok()?;
+    if !any_scheme && !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    let has_userinfo = !parsed.username().is_empty() || parsed.password().is_some();
+    let has_query = parsed.query().is_some();
+    let redacted_path = redact_download_paths(parsed.path());
+    let path_changed = redacted_path != parsed.path();
+    let redacted_fragment = parsed.fragment().map(redact_download_paths);
+    let fragment_changed = redacted_fragment.as_deref() != parsed.fragment();
+
+    if !has_userinfo && !has_query && !path_changed && !fragment_changed {
+        return None;
+    }
+
+    let mut rebuilt = String::with_capacity(raw.len());
+    rebuilt.push_str(parsed.scheme());
+    rebuilt.push_str("://");
+    if has_userinfo {
+        rebuilt.push_str("[REDACTED]@");
+    }
+    if let Some(host) = parsed.host_str() {
+        rebuilt.push_str(host);
+    }
+    if let Some(port) = parsed.port() {
+        rebuilt.push(':');
+        rebuilt.push_str(&port.to_string());
+    }
+    rebuilt.push_str(&redacted_path);
+    if has_query {
+        rebuilt.push_str("?[REDACTED]");
+    }
+    if let Some(fragment) = redacted_fragment {
+        if !fragment.is_empty() {
+            rebuilt.push('#');
+            rebuilt.push_str(&fragment);
+        }
+    }
+    Some(rebuilt)
+}
+
+fn redact_urls_in_text(text: &str) -> String {
+    if !text.contains("://") {
+        return text.to_string();
+    }
+
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0;
+    let mut changed = false;
+
+    while let Some(rel_sep) = text[cursor..].find("://") {
+        let sep = cursor + rel_sep;
+        let mut scheme_start = sep;
+        while scheme_start > cursor {
+            let prev = bytes[scheme_start - 1];
+            if prev.is_ascii_alphanumeric() || matches!(prev, b'+' | b'-' | b'.') {
+                scheme_start -= 1;
+            } else {
+                break;
+            }
+        }
+        let scheme = &text[scheme_start..sep];
+        if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+            out.push_str(&text[cursor..sep + 3]);
+            cursor = sep + 3;
+            continue;
+        }
+
+        let mut end = sep + 3;
+        while end < bytes.len() {
+            let b = bytes[end];
+            if b.is_ascii_whitespace()
+                || b.is_ascii_control()
+                || matches!(
+                    b,
+                    b'"' | b'\'' | b'`' | b'<' | b'>' | b'{' | b'}' | b'|' | b'^' | b'\\'
+                )
+            {
+                break;
+            }
+            end += 1;
+        }
+
+        // Trim trailing punctuation that commonly wraps URLs in prose/logs.
+        while end > sep + 3 {
+            let last = bytes[end - 1];
+            let candidate = &text[scheme_start..end];
+            let strip = match last {
+                b'.' | b',' | b';' | b'!' => true,
+                b')' => {
+                    candidate.bytes().filter(|&c| c == b')').count()
+                        > candidate.bytes().filter(|&c| c == b'(').count()
+                }
+                b']' => {
+                    candidate.bytes().filter(|&c| c == b']').count()
+                        > candidate.bytes().filter(|&c| c == b'[').count()
+                }
+                _ => false,
+            };
+            if strip {
+                end -= 1;
+            } else {
+                break;
+            }
+        }
+
+        let candidate = &text[scheme_start..end];
+        out.push_str(&text[cursor..scheme_start]);
+        if let Some(sanitized) = sanitize_parsed_url(candidate, false) {
+            out.push_str(&sanitized);
+            changed = true;
+        } else {
+            out.push_str(candidate);
+        }
+        cursor = end;
+    }
+
+    if !changed {
+        return text.to_string();
+    }
+    out.push_str(&text[cursor..]);
+    out
+}
+
+fn redact_sensitive_text(text: &str) -> String {
+    let urls_redacted = redact_urls_in_text(text);
+    redact_download_paths(&urls_redacted)
+}
+
+fn sanitize_url_value(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(sanitized) = sanitize_parsed_url(trimmed, true) {
+        return sanitized;
+    }
+    // Even if URL parsing fails (e.g. relative URL or partial string), redact query and download tokens.
+    let redacted = redact_sensitive_text(raw);
+    if let Some((before_query, _)) = redacted.split_once('?') {
+        format!("{before_query}?[REDACTED]")
+    } else {
+        redacted
+    }
 }
 
 fn trim_text(value: &str, limit: usize, truncated: &mut bool) -> String {
@@ -188,7 +393,12 @@ fn snapshot(value: &Value, key: Option<&str>, depth: usize, truncated: &mut bool
                     s.len()
                 ))
             } else {
-                json!(trim_text(s, FIELD_LIMIT, truncated))
+                let sanitized = if key.is_some_and(url_field) {
+                    sanitize_url_value(s)
+                } else {
+                    redact_sensitive_text(s)
+                };
+                json!(trim_text(&sanitized, FIELD_LIMIT, truncated))
             }
         }
         Value::Array(values) => {
@@ -289,5 +499,81 @@ mod tests {
         );
         assert!(detail.request_truncated);
         assert!(detail.command.as_ref().unwrap().contains("TRUNCATED"));
+    }
+
+    #[test]
+    fn redacts_extended_secret_fields_download_tokens_and_url_credentials_and_queries() {
+        let dl_token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let input = json!({
+            "command": format!(
+                "curl 'https://alice:topsecret@api.example.com/v1/file?sig=secret_sig&exp=99' && curl https://mcp.example.com/downloads/{dl_token}"
+            ),
+            "webhook_secret": "whsec_123",
+            "tls_private_key": "-----BEGIN PRIVATE KEY-----",
+            "Set-Cookie": "sid=supersecret; HttpOnly",
+            "X-Api-Key": "xapi-999",
+            "url": "https://bob:pw123@files.example.com/item?token=tkn123",
+            "download_url": format!("https://mcp.example.com/downloads/{dl_token}?dl=1")
+        });
+        let response = json!({
+            "structuredContent": {
+                "download_url": format!("https://mcp.example.com/downloads/{dl_token}"),
+                "message": format!("GET /downloads/{dl_token} or https://u:p@ext.example/a?k=v"),
+                "clean_url": "https://example.com/docs/status"
+            }
+        });
+
+        let detail =
+            CallDetails::from_arguments("exec", Some(&input)).with_response(Some(&response), None);
+
+        let cmd = detail.command.as_deref().unwrap();
+        assert!(
+            !cmd.contains("alice:topsecret"),
+            "userinfo leaked in command: {cmd}"
+        );
+        assert!(
+            !cmd.contains("secret_sig"),
+            "query leaked in command: {cmd}"
+        );
+        assert!(
+            !cmd.contains(dl_token),
+            "download token leaked in command: {cmd}"
+        );
+        assert!(cmd.contains("https://[REDACTED]@api.example.com/v1/file?[REDACTED]"));
+        assert!(cmd.contains("https://mcp.example.com/downloads/[REDACTED]"));
+
+        for leaked in [
+            "whsec_123",
+            "BEGIN PRIVATE KEY",
+            "supersecret",
+            "xapi-999",
+            "bob:pw123",
+            "tkn123",
+            dl_token,
+            "secret_sig",
+        ] {
+            assert!(
+                !detail.request_json.contains(leaked),
+                "leaked {leaked:?} in request_json: {}",
+                detail.request_json
+            );
+        }
+        assert!(detail
+            .request_json
+            .contains("https://[REDACTED]@files.example.com/item?[REDACTED]"));
+        assert!(detail
+            .request_json
+            .contains("https://mcp.example.com/downloads/[REDACTED]?[REDACTED]"));
+
+        assert!(!detail.response_json.contains(dl_token));
+        assert!(!detail.response_json.contains("u:p@"));
+        assert!(!detail.response_json.contains("k=v"));
+        assert!(detail
+            .response_json
+            .contains("https://mcp.example.com/downloads/[REDACTED]"));
+        assert!(detail.response_json.contains("GET /downloads/[REDACTED]"));
+        assert!(detail
+            .response_json
+            .contains("https://example.com/docs/status"));
     }
 }

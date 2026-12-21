@@ -4,11 +4,9 @@ use super::{
     Config,
 };
 use crate::core::error::{Error, Result};
-use std::{
-    fs::{self, OpenOptions},
-    io::Write,
-    path::Path,
-};
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+use std::{fs, io::Write, path::Path};
 use toml_edit::{value, Array, DocumentMut, Item, Table};
 
 const BUILTIN_TEMPLATE: &str = r#"# Target Ops configuration.
@@ -88,6 +86,9 @@ max_calls = 100000
 [server]
 # Server name advertised during MCP initialize.
 name = "mcp-target-ops"
+# Trusted reverse-proxy IPs or CIDRs allowed to supply X-Forwarded-* headers.
+# Empty by default so spoofed forwarded headers from direct clients are ignored.
+trusted_proxies = []
 # Allow OAuth Dynamic Client Registration at /oauth/register.
 oauth_allow_dynamic_client_registration = true
 # Lifetime of one-time OAuth authorization codes, in seconds.
@@ -277,38 +278,57 @@ fn insert_if_missing(table: &mut Table, key: &str, item: Item) {
 }
 
 fn write_document(path: &Path, rendered: &str) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|err| {
+    let parent = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent).map_err(|err| {
+        Error::Config(format!(
+            "failed to create config directory {}: {err}",
+            parent.display()
+        ))
+    })?;
+
+    let mut tmp = tempfile::NamedTempFile::new_in(parent).map_err(|err| {
+        Error::Config(format!(
+            "failed to create temporary config file in {}: {err}",
+            parent.display()
+        ))
+    })?;
+    #[cfg(unix)]
+    tmp.as_file()
+        .set_permissions(fs::Permissions::from_mode(0o600))
+        .map_err(|err| {
             Error::Config(format!(
-                "failed to create config directory {}: {err}",
-                parent.display()
+                "failed to set permissions on temporary config file {}: {err}",
+                tmp.path().display()
             ))
         })?;
-    }
-
-    if path.exists() {
-        fs::write(path, rendered).map_err(|err| {
+    tmp.as_file_mut()
+        .write_all(rendered.as_bytes())
+        .map_err(|err| {
             Error::Config(format!(
-                "failed to rewrite config {}: {err}",
+                "failed to write temporary config for {}: {err}",
                 path.display()
             ))
         })?;
-        return Ok(());
-    }
-
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
+    tmp.as_file_mut().sync_all().map_err(|err| {
+        Error::Config(format!(
+            "failed to sync temporary config for {}: {err}",
+            path.display()
+        ))
+    })?;
+    tmp.persist(path).map_err(|err| {
+        Error::Config(format!(
+            "failed to atomically replace config {}: {}",
+            path.display(),
+            err.error
+        ))
+    })?;
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+    if let Ok(dir) = fs::File::open(parent) {
+        let _ = dir.sync_all();
     }
-    let mut file = options.open(path).map_err(|err| {
-        Error::Config(format!("failed to create config {}: {err}", path.display()))
-    })?;
-    file.write_all(rendered.as_bytes()).map_err(|err| {
-        Error::Config(format!("failed to write config {}: {err}", path.display()))
-    })?;
     Ok(())
 }
 
@@ -391,5 +411,59 @@ url = "https://example.com/mcp"
         assert!(!config.config.rewrite_on_start);
         assert_eq!(config.runtime.job_wait_default_timeout_ms, 60_000);
         assert_eq!(written, original);
+    }
+
+    #[test]
+    fn write_document_replaces_atomically_with_private_mode_and_no_temp_leftovers() {
+        let temp = tempdir().unwrap();
+        let path = temp.path().join("config.toml");
+
+        write_document(&path, "[server]\nname = \"v1\"\n").unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "[server]\nname = \"v1\"\n"
+        );
+        #[cfg(unix)]
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        #[cfg(unix)]
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+
+        write_document(&path, "[server]\nname = \"v2\"\n").unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "[server]\nname = \"v2\"\n"
+        );
+        #[cfg(unix)]
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        let entries: Vec<_> = fs::read_dir(temp.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(entries, vec![std::ffi::OsString::from("config.toml")]);
+    }
+
+    #[test]
+    fn write_document_failure_leaves_no_temp_files_behind() {
+        let temp = tempdir().unwrap();
+        let dir_target = temp.path().join("is-a-directory");
+        fs::create_dir(&dir_target).unwrap();
+
+        let err = write_document(&dir_target, "[server]\nname = \"fail\"\n")
+            .expect_err("persisting over a directory must fail");
+        assert!(err.to_string().contains("atomically replace"));
+
+        let entries: Vec<_> = fs::read_dir(temp.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(entries, vec![std::ffi::OsString::from("is-a-directory")]);
     }
 }

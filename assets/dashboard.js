@@ -12,7 +12,7 @@ const app = {
   hours: 24, session: null, client: "", tool: "", status: "", search: "",
   calls: [], nextBefore: null, data: null,
   knownClients: new Set(), knownTools: new Set(), loading: false, requestSeq: 0,
-  pagesLoaded: 1, reloadQueued: false, detailSeq: 0,
+  pagesLoaded: 1, queuedReload: null, detailSeq: 0,
 };
 
 function node(tag, className, text) {
@@ -261,10 +261,19 @@ function closeDrawer() {
 }
 
 async function refresh(more = false) {
-  if (app.loading) { app.reloadQueued = true; return; }
+  if (more && !app.loading && app.nextBefore === null) return;
+  if (app.loading) {
+    if (!more) {
+      app.queuedReload = "reset";
+    } else if (app.queuedReload !== "reset") {
+      app.queuedReload = "more";
+    }
+    return;
+  }
   app.loading = true;
   const seq = ++app.requestSeq;
   $("refresh").disabled = true;
+  $("loadMore").disabled = true;
   $("errorBar").hidden = true;
   const params = new URLSearchParams({ hours: app.hours, limit: 60 });
   if (app.session) params.set("session", app.session.key);
@@ -277,7 +286,7 @@ async function refresh(more = false) {
     const response = await fetch(`/dashboard/api?${params}`, { cache: "no-store", credentials: "same-origin" });
     if (!response.ok) throw new Error(`HTTP ${response.status}: ${response.status === 401 ? "认证未通过" : "无法读取活动数据"}`);
     const data = await response.json();
-    if (seq !== app.requestSeq || app.reloadQueued) return;
+    if (seq !== app.requestSeq || app.queuedReload === "reset") return;
     app.data = data;
     if (more) {
       app.calls.push(...data.calls);
@@ -294,10 +303,16 @@ async function refresh(more = false) {
     $("errorBar").textContent = `读取调用记录失败：${err.message}`;
     $("errorBar").hidden = false;
   } finally {
+    const nextAction = app.queuedReload;
+    app.queuedReload = null;
     app.loading = false;
     $("refresh").disabled = false;
     $("loadMore").disabled = false;
-    if (app.reloadQueued) { app.reloadQueued = false; refresh(); }
+    if (nextAction === "reset") {
+      refresh(false);
+    } else if (nextAction === "more" && app.nextBefore !== null) {
+      refresh(true);
+    }
   }
 }
 

@@ -174,6 +174,23 @@ fn validate_server(config: &Config) -> Result<()> {
         server.oauth_authorization_password.as_deref(),
     )?;
 
+    if server.oauth_enabled && server.oauth_authorization_password.is_none() {
+        return Err(Error::Config(
+            "server.oauth_authorization_password must be configured when OAuth is enabled"
+                .to_string(),
+        ));
+    }
+
+    if let Some(proxy) = server
+        .trusted_proxies
+        .iter()
+        .find(|entry| !super::is_valid_trusted_proxy_spec(entry))
+    {
+        return Err(Error::Config(format!(
+            "server.trusted_proxies contains an invalid IP or CIDR entry: {proxy:?}"
+        )));
+    }
+
     if let Some(base_url) = &server.public_base_url {
         if base_url.trim().is_empty() || base_url.trim() != base_url {
             return Err(Error::Config(
