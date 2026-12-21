@@ -61,21 +61,32 @@
 
       <section class="metrics">
         <div class="metric"><div class="metric-label">调用次数</div><div class="metric-number" id="metricCalls">—</div></div>
-                <div class="metric"><div class="metric-label">客户端</div><div class="metric-number" id="metricClients">—</div></div>
-        <div class="metric"><div class="metric-label">失败率</div><div class="metric-number" id="metricError">—</div><div class="metric-description" id="errorDetail">— 次失败</div></div>
+        <div class="metric"><div class="metric-label">客户端</div><div class="metric-number" id="metricClients">—</div></div>
+        <button type="button" id="errorMetricCard" class="metric metric-action" aria-pressed="false" title="点击切换仅看失败记录">
+          <span class="metric-label"><span>失败率</span><span class="metric-hint" id="errorFilterHint">仅看失败</span></span>
+          <span class="metric-number" id="metricError">—</span>
+          <span class="metric-description" id="errorDetail">— 次失败</span>
+        </button>
         <div class="metric"><div class="metric-label">P95 耗时</div><div class="metric-number" id="metricLatency">—</div><div class="metric-description" id="avgDetail">平均 —</div></div>
       </section>
 
       <section class="panel calls-panel" id="calls">
-        <div class="panel-head"><h2>最近调用</h2></div>
+        <div class="panel-head">
+          <h2>最近调用</h2>
+          <div class="panel-actions">
+            <button type="button" id="exportCsv" class="secondary-button compact-button" disabled>导出 CSV</button>
+            <button type="button" id="exportJson" class="secondary-button compact-button" disabled>导出 JSON</button>
+          </div>
+        </div>
         <div class="filters">
-          <label class="search-wrapper"><span>⌕</span><input id="search" placeholder="搜索命令、文件、工具或客户端" autocomplete="off" aria-label="搜索命令、工具、目标或客户端"></label>
+          <label class="search-wrapper"><span>⌕</span><input id="search" placeholder="搜索命令、文件、工具、目标或客户端" autocomplete="off" aria-label="搜索命令、工具、目标或客户端"><kbd class="search-kbd" aria-hidden="true">/</kbd></label>
           <select id="clientFilter" aria-label="筛选客户端"><option value="">全部客户端</option></select>
+          <select id="targetFilter" aria-label="筛选目标"><option value="">全部目标</option></select>
           <select id="toolFilter" aria-label="筛选工具"><option value="">全部工具</option></select>
           <select id="statusFilter" aria-label="筛选状态"><option value="">全部状态</option><option value="ok">成功</option><option value="error">失败</option></select>
-          <button id="resetFilters" class="text-button">清除筛选</button>
+          <button type="button" id="resetFilters" class="text-button">清除筛选</button>
         </div>
-        <div id="activeFilters" class="active-filters" hidden></div>
+        <div id="activeFilters" class="active-filters" role="region" aria-label="已激活筛选条件" hidden></div>
         <div class="table-container">
           <table>
             <thead><tr><th>时间</th><th>客户端</th><th>工具</th><th>操作</th><th>目标</th><th>耗时</th><th>状态</th><th></th></tr></thead>
@@ -112,7 +123,19 @@
 </div>
 <div id="drawerOverlay" class="drawer-overlay" hidden></div>
 <aside id="detailDrawer" class="detail-drawer" aria-label="调用详情" aria-hidden="true">
-  <div class="drawer-heading"><div class="drawer-heading-text"><h2 id="drawerTitle">调用详情</h2><div id="drawerMeta" class="drawer-meta"></div></div><button id="closeDrawer" class="icon-button" aria-label="关闭详情">×</button></div>
+  <div class="drawer-heading">
+    <div class="drawer-heading-text">
+      <h2 id="drawerTitle">调用详情</h2>
+      <div id="drawerMeta" class="drawer-meta"></div>
+    </div>
+    <div class="drawer-controls">
+      <span id="drawerPos" class="drawer-pos" hidden></span>
+      <button type="button" id="prevCall" class="icon-button drawer-nav-btn" title="上一条 (↑ / k)" aria-label="上一条调用" disabled>↑</button>
+      <button type="button" id="nextCall" class="icon-button drawer-nav-btn" title="下一条 (↓ / j)" aria-label="下一条调用" disabled>↓</button>
+      <button type="button" id="closeDrawer" class="icon-button" title="关闭详情 (Esc)" aria-label="关闭详情">×</button>
+    </div>
+  </div>
+  <div id="drawerQuickActions" class="drawer-quick-actions" hidden></div>
   <div id="drawerContent" class="drawer-content"></div>
 </aside>
 </body>

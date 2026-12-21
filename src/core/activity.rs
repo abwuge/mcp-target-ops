@@ -117,6 +117,7 @@ pub struct Query {
     pub before: Option<i64>,
     pub session: Option<String>,
     pub client: Option<String>,
+    pub target: Option<String>,
     pub tool: Option<String>,
     pub status: Option<String>,
     pub search: Option<String>,
@@ -202,6 +203,7 @@ impl ActivityStore {
              CREATE INDEX IF NOT EXISTS idx_calls_session ON calls(session_key, started_ms DESC);
              CREATE INDEX IF NOT EXISTS idx_calls_name_time ON calls(name, started_ms DESC);
              CREATE INDEX IF NOT EXISTS idx_calls_status_time ON calls(status, started_ms DESC);
+             CREATE INDEX IF NOT EXISTS idx_calls_target_time ON calls(target, started_ms DESC);
              CREATE TABLE IF NOT EXISTS call_details (
                call_id INTEGER PRIMARY KEY REFERENCES calls(id) ON DELETE CASCADE,
                command_text TEXT,
@@ -421,30 +423,45 @@ impl ActivityStore {
             return Ok(None);
         }
         let conn = self.read_conn.lock().unwrap_or_else(|e| e.into_inner());
-        match conn.query_row(
-            "SELECT c.id, d.command_text, d.cwd, d.request_json, d.response_json,
+        let sql = format!(
+            "SELECT c.id, c.started_ms, c.duration_ms, c.kind, c.name, c.status,
+                    c.target, c.rpc_error_code, s.session_key, s.grouping, s.session_id,
+                    {CLIENT_SQL} AS client,
+                    d.command_text, d.cwd, d.request_json, d.response_json,
                     d.request_truncated, d.response_truncated
-             FROM calls c LEFT JOIN call_details d ON d.call_id = c.id
-             WHERE c.id=?1",
-            params![call_id],
-            |row| {
-                let arguments: Option<String> = row.get(3)?;
-                let result: Option<String> = row.get(4)?;
-                Ok(json!({
-                    "id": row.get::<_,i64>(0)?,
-                    "available": arguments.is_some(),
-                    "command": row.get::<_,Option<String>>(1)?,
-                    "cwd": row.get::<_,Option<String>>(2)?,
-                    "arguments": arguments.and_then(|value|serde_json::from_str::<Value>(&value).ok()),
-                    "result": result.and_then(|value|serde_json::from_str::<Value>(&value).ok()),
-                    "request_truncated": row.get::<_,Option<bool>>(5)?.unwrap_or(false),
-                    "response_truncated": row.get::<_,Option<bool>>(6)?.unwrap_or(false)
-                }))
-            }
-        ) {
+             FROM calls c
+             JOIN sessions s ON c.session_key = s.session_key
+             LEFT JOIN call_details d ON d.call_id = c.id
+             WHERE c.id=?1"
+        );
+        match conn.query_row(&sql, params![call_id], |row| {
+            let arguments: Option<String> = row.get(14)?;
+            let result: Option<String> = row.get(15)?;
+            Ok(json!({
+                "id": row.get::<_, i64>(0)?,
+                "started_ms": row.get::<_, i64>(1)?,
+                "duration_ms": row.get::<_, f64>(2)?,
+                "kind": row.get::<_, String>(3)?,
+                "name": row.get::<_, String>(4)?,
+                "status": row.get::<_, String>(5)?,
+                "target": row.get::<_, Option<String>>(6)?,
+                "rpc_error_code": row.get::<_, Option<i64>>(7)?,
+                "session_key": row.get::<_, String>(8)?,
+                "grouping": row.get::<_, String>(9)?,
+                "session_id": row.get::<_, Option<String>>(10)?,
+                "client": row.get::<_, String>(11)?,
+                "available": arguments.is_some(),
+                "command": row.get::<_, Option<String>>(12)?,
+                "cwd": row.get::<_, Option<String>>(13)?,
+                "arguments": arguments.and_then(|value| serde_json::from_str::<Value>(&value).ok()),
+                "result": result.and_then(|value| serde_json::from_str::<Value>(&value).ok()),
+                "request_truncated": row.get::<_, Option<bool>>(16)?.unwrap_or(false),
+                "response_truncated": row.get::<_, Option<bool>>(17)?.unwrap_or(false)
+            }))
+        }) {
             Ok(row) => Ok(Some(row)),
             Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
-            Err(err) => Err(err.into())
+            Err(err) => Err(err.into()),
         }
     }
 
@@ -461,6 +478,10 @@ impl ActivityStore {
         if let Some(client) = clean(query.client) {
             where_parts.push(format!("{CLIENT_SQL} = ?"));
             base_args.push(SqlValue::Text(client));
+        }
+        if let Some(target) = clean(query.target) {
+            where_parts.push("c.target = ?".into());
+            base_args.push(SqlValue::Text(target));
         }
         if let Some(tool) = clean(query.tool) {
             where_parts.push("c.name = ?".into());
@@ -501,7 +522,7 @@ impl ActivityStore {
             &format!(
                 "CREATE TEMP TABLE _activity_filtered AS
                  SELECT c.id, c.session_key, c.started_ms, c.duration_ms, c.kind, c.name, c.status,
-                        {CLIENT_SQL} AS client
+                        c.target, {CLIENT_SQL} AS client
                  FROM calls c JOIN sessions s ON c.session_key=s.session_key
                  WHERE {sessions_where}"
             ),
@@ -569,6 +590,26 @@ impl ActivityStore {
             })?;
             for row in rows {
                 top_tools.push(row?);
+            }
+        }
+
+        let mut top_targets = Vec::new();
+        {
+            let mut stmt = tx.prepare(&format!(
+                "SELECT target, COUNT(*), COALESCE(SUM(status='error'),0)
+                 FROM temp._activity_filtered
+                 WHERE {filtered_where} AND target IS NOT NULL AND TRIM(target) != ''
+                 GROUP BY target ORDER BY COUNT(*) DESC, target ASC LIMIT 50"
+            ))?;
+            let rows = stmt.query_map(params_from_iter(filtered_args.iter()), |row| {
+                Ok(json!({
+                    "name": row.get::<_, String>(0)?,
+                    "count": row.get::<_, i64>(1)?,
+                    "errors": row.get::<_, i64>(2)?
+                }))
+            })?;
+            for row in rows {
+                top_targets.push(row?);
             }
         }
 
@@ -681,7 +722,7 @@ impl ActivityStore {
             "window_hours": hours,
             "summary": {"count": count, "errors":errors, "sessions":distinct_sessions,
                 "clients":distinct_clients, "avg_ms":avg_ms, "p95_ms":p95_ms},
-            "top_tools":top_tools, "trend":trend, "sessions":sessions, "calls":calls,
+            "top_tools":top_tools, "top_targets":top_targets, "trend":trend, "sessions":sessions, "calls":calls,
             "next_before":next_before
         }))
     }
@@ -1023,5 +1064,139 @@ mod tests {
         let call_id = filtered["calls"][0]["id"].as_i64().unwrap();
         let detail = store.call_details(call_id).unwrap().unwrap();
         assert_eq!(detail["command"], "echo needle-alpha");
+    }
+
+    #[test]
+    fn target_filtering_top_targets_aggregation_and_call_details_metadata() {
+        let (_dir, store) = store();
+        let now = now_ms();
+
+        // Confirm idx_calls_target_time index exists in schema.
+        let index_exists: i64 = store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_calls_target_time'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(index_exists, 1);
+
+        let mut c1 = Caller::from_scoped_session("sess-a", "oauth-grant:g1");
+        c1.client_name = Some("Claude Desktop".into());
+        let mut c2 = Caller::from_scoped_session("sess-b", "oauth-grant:g2");
+        c2.client_name = Some("Cursor".into());
+
+        let samples = [
+            (&c1, "exec", "ok", Some("ssh:prod-a"), Some("uptime")),
+            (&c1, "file_read", "ok", Some("ssh:prod-a"), None),
+            (
+                &c1,
+                "exec",
+                "error",
+                Some("ssh:prod-a"),
+                Some("systemctl restart nginx"),
+            ),
+            (&c2, "exec", "ok", Some("ssh:prod-b"), Some("df -h")),
+            (&c2, "file_write", "error", Some("ssh:prod-b"), None),
+            (&c2, "exec", "ok", Some("local"), Some("uname -a")),
+            (&c1, "server_info", "ok", None, None),
+            (&c1, "ping", "error", Some(""), None),
+            (&c2, "ping", "ok", Some("   "), None),
+        ];
+
+        for (i, (caller, name, status, target, cmd)) in samples.into_iter().enumerate() {
+            store
+                .record(Event {
+                    caller: caller.clone(),
+                    started_ms: now - (10_000 - i as i64 * 100),
+                    duration_ms: 10.0 + i as f64,
+                    kind: "tool",
+                    name: name.into(),
+                    status,
+                    target: target.map(str::to_string),
+                    argument_keys: vec![],
+                    rpc_error_code: if status == "error" {
+                        Some(-32000)
+                    } else {
+                        None
+                    },
+                    details: cmd
+                        .map(|c| CallDetails::from_arguments(name, Some(&json!({"command": c})))),
+                })
+                .unwrap();
+        }
+
+        // Unfiltered query: top_targets ordered by count DESC and ignores None/empty/whitespace.
+        let all = store.query(Query::default()).unwrap();
+        assert_eq!(all["summary"]["count"], 9);
+        assert_eq!(
+            all["top_targets"],
+            json!([
+                {"name": "ssh:prod-a", "count": 3, "errors": 1},
+                {"name": "ssh:prod-b", "count": 2, "errors": 1},
+                {"name": "local", "count": 1, "errors": 0},
+            ])
+        );
+
+        // Exact target filter.
+        let prod_a = store
+            .query(Query {
+                target: Some("ssh:prod-a".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(prod_a["summary"]["count"], 3);
+        assert_eq!(prod_a["summary"]["errors"], 1);
+        assert_eq!(
+            prod_a["top_targets"],
+            json!([{"name": "ssh:prod-a", "count": 3, "errors": 1}])
+        );
+        assert!(prod_a["calls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|call| call["target"] == "ssh:prod-a"));
+
+        // Multi-condition combination: target + status + tool + client + session.
+        let combined = store
+            .query(Query {
+                target: Some("ssh:prod-a".into()),
+                status: Some("error".into()),
+                tool: Some("exec".into()),
+                client: Some("Claude Desktop".into()),
+                session: Some(c1.key.clone()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(combined["summary"]["count"], 1);
+        assert_eq!(combined["summary"]["errors"], 1);
+        assert_eq!(combined["calls"][0]["name"], "exec");
+        assert_eq!(combined["calls"][0]["target"], "ssh:prod-a");
+
+        // Nonexistent target yields empty result and empty top_targets.
+        let missing = store
+            .query(Query {
+                target: Some("ssh:does-not-exist".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(missing["summary"]["count"], 0);
+        assert_eq!(missing["top_targets"], json!([]));
+        assert_eq!(missing["calls"], json!([]));
+
+        // call_details returns metadata needed for deep-link drawer hydration.
+        let err_call_id = combined["calls"][0]["id"].as_i64().unwrap();
+        let detail = store.call_details(err_call_id).unwrap().unwrap();
+        assert_eq!(detail["id"], err_call_id);
+        assert_eq!(detail["name"], "exec");
+        assert_eq!(detail["status"], "error");
+        assert_eq!(detail["target"], "ssh:prod-a");
+        assert_eq!(detail["client"], "Claude Desktop");
+        assert_eq!(detail["session_key"], c1.key);
+        assert_eq!(detail["available"], true);
+        assert_eq!(detail["command"], "systemctl restart nginx");
     }
 }

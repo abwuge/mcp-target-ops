@@ -40,17 +40,40 @@ const DashboardDetail = (() => {
     if (call.name === "mcp_tool_call" && args.tool) return args.tool;
     return readableName(call.name);
   }
+  async function copyToClipboard(text) {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      await navigator.clipboard.writeText(text);
+      return;
+    }
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.setAttribute("readonly", "");
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.append(ta);
+    ta.select();
+    const ok = document.execCommand("copy");
+    ta.remove();
+    if (!ok) throw new Error("copy failed");
+  }
   function codeBox(parent, label, value, className = "") {
     const frame = create("section", "detail-code-frame " + className);
     const header = create("div", "detail-code-head");
     header.append(create("strong", "", label));
     const copy = create("button", "log-copy", "复制");
     copy.type = "button";
+    let resetTimer = null;
     copy.addEventListener("click", async () => {
+      clearTimeout(resetTimer);
       try {
-        await navigator.clipboard.writeText(String(value));
+        await copyToClipboard(String(value));
         copy.textContent = "已复制";
-      } catch (_) { copy.textContent = "复制失败"; }
+      } catch (_) {
+        copy.textContent = "复制失败";
+      }
+      resetTimer = setTimeout(() => {
+        copy.textContent = "复制";
+      }, 1600);
     });
     header.append(copy);
     frame.append(header, create("pre", "detail-code-body", String(value)));

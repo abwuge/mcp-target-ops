@@ -277,6 +277,7 @@ pub(super) fn handle(
                 before: params.get("before").and_then(|s| s.parse().ok()),
                 session: params.get("session").cloned(),
                 client: params.get("client").cloned(),
+                target: params.get("target").cloned(),
                 tool: params.get("tool").cloned(),
                 status: params.get("status").cloned(),
                 search: params.get("search").cloned(),
@@ -986,6 +987,188 @@ mod tests {
 
         clear_failed_attempts("203.0.113.10");
         clear_failed_attempts("203.0.113.11");
+        worker.join().expect("server thread completes");
+    }
+
+    #[test]
+    fn dashboard_assets_keep_safe_dom_rendering_and_interactive_controls() {
+        for expected in [
+            "id=\"targetFilter\"",
+            "id=\"errorMetricCard\"",
+            "id=\"exportCsv\"",
+            "id=\"exportJson\"",
+            "id=\"prevCall\"",
+            "id=\"nextCall\"",
+            "id=\"drawerPos\"",
+            "id=\"drawerQuickActions\"",
+        ] {
+            assert!(
+                HTML.contains(expected),
+                "dashboard HTML missing expected control: {expected}"
+            );
+        }
+        for (name, source) in [
+            ("dashboard.js", JS),
+            ("dashboard-detail.js", DETAIL_JS),
+            ("dashboard-diff.js", DIFF_JS),
+        ] {
+            for unsafe_sink in ["innerHTML", "outerHTML", "insertAdjacentHTML"] {
+                assert!(
+                    !source.contains(unsafe_sink),
+                    "{name} must not use unsafe DOM sink {unsafe_sink}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn dashboard_api_supports_target_filter_top_targets_and_call_details() {
+        use crate::core::{
+            activity::{now_ms, Caller, Event},
+            audit::CallDetails,
+        };
+        use std::{
+            io::{Read, Write},
+            net::TcpStream,
+            thread,
+        };
+        use tempfile::tempdir;
+        use tiny_http::Server;
+
+        let _test_lock = dashboard_http_test_lock();
+
+        let temp = tempdir().expect("temporary directory");
+        let mut config = Config::default();
+        config.server.runtime_dir = temp.path().join("runtime");
+        config.server.oauth_state_file = None;
+        config.activity.enabled = true;
+        config.activity.database_path = temp.path().join("activity/calls.sqlite3");
+        config.activity.dashboard_password = Some("api-test-pass".into());
+        let state = Arc::new(AppState::new(config).expect("state initializes"));
+
+        let store = state.activity.as_ref().expect("activity store enabled");
+        let token = store
+            .issue_dashboard_session("api-test-pass")
+            .expect("session issued");
+
+        let mut caller = Caller::from_scoped_session("sess-http", "oauth-grant:g1");
+        caller.client_name = Some("Claude Code".into());
+        let now = now_ms();
+        for (idx, (name, status, target, cmd)) in [
+            ("exec", "ok", Some("ssh:web-1"), Some("ls -la")),
+            ("exec", "error", Some("ssh:web-1"), Some("nginx -t")),
+            ("file_read", "ok", Some("ssh:db-1"), None),
+            ("server_info", "ok", None, None),
+            ("ping", "ok", Some(""), None),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            store
+                .record(Event {
+                    caller: caller.clone(),
+                    started_ms: now - (5_000 - idx as i64 * 100),
+                    duration_ms: 12.0 + idx as f64,
+                    kind: "tool",
+                    name: name.into(),
+                    status,
+                    target: target.map(str::to_string),
+                    argument_keys: vec![],
+                    rpc_error_code: if status == "error" {
+                        Some(-32001)
+                    } else {
+                        None
+                    },
+                    details: cmd.map(|c| {
+                        CallDetails::from_arguments(name, Some(&serde_json::json!({"command": c})))
+                    }),
+                })
+                .expect("record activity event");
+        }
+
+        let server = Server::http("127.0.0.1:0").expect("bind ephemeral port");
+        let addr = server.server_addr().to_ip().expect("tcp address");
+        let server_state = Arc::clone(&state);
+        let worker = thread::spawn(move || {
+            for _ in 0..6 {
+                let request = server.recv().expect("incoming request");
+                let path = request
+                    .url()
+                    .split('?')
+                    .next()
+                    .unwrap_or(request.url())
+                    .to_string();
+                handle(Arc::clone(&server_state), request, Method::Get, &path)
+                    .expect("dashboard handler responds");
+            }
+        });
+
+        let get_json = |uri: &str| -> (String, serde_json::Value) {
+            let mut stream = TcpStream::connect(addr).expect("connect");
+            let req = format!(
+                "GET {uri} HTTP/1.1\r\nHost: {addr}\r\nCookie: {COOKIE_NAME}={token}\r\nConnection: close\r\n\r\n"
+            );
+            stream.write_all(req.as_bytes()).expect("write");
+            stream.flush().expect("flush");
+            let mut raw = String::new();
+            stream.read_to_string(&mut raw).expect("read");
+            let (head, body) = raw.split_once("\r\n\r\n").expect("http response framing");
+            let status_line = head.lines().next().unwrap_or_default().to_string();
+            let parsed = serde_json::from_str(body).expect("valid json body");
+            (status_line, parsed)
+        };
+
+        // 1. Unfiltered API includes top_targets sorted by count DESC without empty targets.
+        let (s1, d1) = get_json("/dashboard/api?hours=24");
+        assert!(s1.starts_with("HTTP/1.1 200"), "got: {s1}");
+        assert_eq!(d1["summary"]["count"], 5);
+        assert_eq!(
+            d1["top_targets"],
+            serde_json::json!([
+                {"name": "ssh:web-1", "count": 2, "errors": 1},
+                {"name": "ssh:db-1", "count": 1, "errors": 0},
+            ])
+        );
+
+        // 2. Target query parameter filters calls and summary.
+        let (s2, d2) = get_json("/dashboard/api?hours=24&target=ssh%3Aweb-1");
+        assert!(s2.starts_with("HTTP/1.1 200"), "got: {s2}");
+        assert_eq!(d2["summary"]["count"], 2);
+        assert_eq!(d2["summary"]["errors"], 1);
+        assert_eq!(d2["calls"].as_array().unwrap().len(), 2);
+        assert!(d2["calls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|call| call["target"] == "ssh:web-1"));
+
+        // 3. Multi-condition combination: target + status + tool.
+        let (s3, d3) =
+            get_json("/dashboard/api?hours=24&target=ssh%3Aweb-1&status=error&tool=exec");
+        assert!(s3.starts_with("HTTP/1.1 200"), "got: {s3}");
+        assert_eq!(d3["summary"]["count"], 1);
+        assert_eq!(d3["calls"][0]["name"], "exec");
+        assert_eq!(d3["calls"][0]["status"], "error");
+        let target_call_id = d3["calls"][0]["id"].as_i64().unwrap();
+
+        // 4. Call detail API returns full metadata for deep linking.
+        let (s4, d4) = get_json(&format!("/dashboard/api/call?id={target_call_id}"));
+        assert!(s4.starts_with("HTTP/1.1 200"), "got: {s4}");
+        assert_eq!(d4["id"], target_call_id);
+        assert_eq!(d4["name"], "exec");
+        assert_eq!(d4["target"], "ssh:web-1");
+        assert_eq!(d4["status"], "error");
+        assert_eq!(d4["client"], "Claude Code");
+        assert_eq!(d4["command"], "nginx -t");
+
+        // 5. Missing call ID returns 404.
+        let (s5, _) = get_json("/dashboard/api/call?id=999999");
+        assert!(s5.starts_with("HTTP/1.1 404"), "got: {s5}");
+
+        // 6. Non-numeric call ID returns 400.
+        let (s6, _) = get_json("/dashboard/api/call?id=not-a-number");
+        assert!(s6.starts_with("HTTP/1.1 400"), "got: {s6}");
+
         worker.join().expect("server thread completes");
     }
 }
