@@ -13,13 +13,53 @@ use rand::{rngs::OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use std::{
     fs as std_fs,
-    io::{Read, Seek, SeekFrom},
+    io::Read,
     path::Path,
-    process::{Command, Stdio},
+    process::{Child, Command, Stdio},
     str::FromStr,
     thread,
     time::{Duration, Instant},
 };
+
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
+
+const MAX_TRANSFER_TIMEOUT_MS: u64 = 60 * 60 * 1000;
+const STAGING_CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_PROCESS_OUTPUT_BYTES: usize = 64 * 1024;
+
+const REMOTE_RSYNC_SCRIPT: &str = r#"
+local_path=$1
+peer_path=$2
+peer_host=$3
+remote_shell=$4
+push=$5
+if ! command -v rsync >/dev/null 2>&1; then
+    printf '%s\n' 'rsync is not installed on transfer initiator' >&2
+    exit 127
+fi
+if [ "$push" = 1 ]; then
+    exec rsync --perms --times --no-links --no-devices --no-specials --protect-args --quiet -e "$remote_shell" -- "$local_path" "$peer_host:$peer_path"
+else
+    exec rsync --perms --times --no-links --no-devices --no-specials --protect-args --quiet -e "$remote_shell" -- "$peer_host:$peer_path" "$local_path"
+fi
+"#;
+
+const REMOTE_SCP_SCRIPT: &str = r#"
+local_path=$1
+peer_spec=$2
+push=$3
+shift 3
+if ! command -v scp >/dev/null 2>&1; then
+    printf '%s\n' 'scp is not installed on transfer initiator' >&2
+    exit 127
+fi
+if [ "$push" = 1 ]; then
+    exec scp -B -q -p "$@" -- "$local_path" "$peer_spec"
+else
+    exec scp -B -q -p "$@" -- "$peer_spec" "$local_path"
+fi
+"#;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct FileTransferRequest {
@@ -58,6 +98,24 @@ struct AttemptFailure {
     diagnostic: String,
 }
 
+fn resolve_timeout(requested_ms: Option<u64>, default_timeout_ms: u64) -> Result<(u64, Duration)> {
+    let timeout_ms = requested_ms.unwrap_or(default_timeout_ms);
+    let max_timeout_ms = MAX_TRANSFER_TIMEOUT_MS.max(default_timeout_ms);
+    if timeout_ms == 0 || timeout_ms > max_timeout_ms {
+        return Err(Error::Tool(format!(
+            "timeout_ms must be between 1 and {max_timeout_ms}"
+        )));
+    }
+    Ok((timeout_ms, Duration::from_millis(timeout_ms)))
+}
+
+fn remaining_until(deadline: Instant, context: &str) -> Result<Duration> {
+    match deadline.checked_duration_since(Instant::now()) {
+        Some(remaining) if !remaining.is_zero() => Ok(remaining),
+        _ => Err(Error::Tool(format!("{context} timed out"))),
+    }
+}
+
 pub fn transfer(state: &AppState, req: FileTransferRequest) -> Result<FileTransferResponse> {
     let source_target = TargetId::from_str(&req.source_target)?;
     let destination_target = TargetId::from_str(&req.destination_target)?;
@@ -86,19 +144,18 @@ pub fn transfer(state: &AppState, req: FileTransferRequest) -> Result<FileTransf
         TargetSource::Explicit,
     )?;
 
-    let timeout_ms = req.timeout_ms.unwrap_or_else(|| {
-        policy::target_policy(source_config)
-            .default_timeout_ms
-            .max(policy::target_policy(destination_config).default_timeout_ms)
-    });
-    let timeout = Duration::from_millis(timeout_ms);
+    let default_timeout_ms = policy::target_policy(source_config)
+        .default_timeout_ms
+        .max(policy::target_policy(destination_config).default_timeout_ms);
+    let (timeout_ms, timeout) = resolve_timeout(req.timeout_ms, default_timeout_ms)?;
+    let deadline = Instant::now() + timeout;
 
     ensure_regular_source(
         state,
         &source_target,
         source_config,
         &req.source_path,
-        timeout,
+        remaining_until(deadline, "source file inspection")?,
     )?;
 
     let destination_exists = fs::file_exists(
@@ -106,7 +163,7 @@ pub fn transfer(state: &AppState, req: FileTransferRequest) -> Result<FileTransf
         &destination_target,
         destination_config,
         &req.destination_path,
-        timeout,
+        remaining_until(deadline, "destination check")?,
     )?;
     if destination_exists && !req.overwrite {
         return Err(Error::Tool(
@@ -141,7 +198,7 @@ pub fn transfer(state: &AppState, req: FileTransferRequest) -> Result<FileTransf
             dst,
             &req.source_path,
             &destination_staging,
-            timeout,
+            deadline,
         ),
         (
             TargetId::Ssh(src_name),
@@ -155,7 +212,7 @@ pub fn transfer(state: &AppState, req: FileTransferRequest) -> Result<FileTransf
             src,
             &req.source_path,
             &destination_staging,
-            timeout,
+            deadline,
         ),
         (
             TargetId::Ssh(src_name),
@@ -170,7 +227,7 @@ pub fn transfer(state: &AppState, req: FileTransferRequest) -> Result<FileTransf
             dst_name,
             dst,
             &destination_staging,
-            timeout,
+            deadline,
         ),
         _ => Err(Error::Target(
             "source or destination target has mismatched configuration".to_string(),
@@ -185,11 +242,17 @@ pub fn transfer(state: &AppState, req: FileTransferRequest) -> Result<FileTransf
                 &destination_target,
                 destination_config,
                 &destination_staging,
-                timeout,
             );
             return Err(err);
         }
     };
+
+    let move_timeout_ms = deadline
+        .checked_duration_since(Instant::now())
+        .map(|remaining| remaining.as_millis().min(u128::from(timeout_ms)) as u64)
+        .unwrap_or(0)
+        .max(STAGING_CLEANUP_TIMEOUT.as_millis() as u64)
+        .min(timeout_ms.max(STAGING_CLEANUP_TIMEOUT.as_millis() as u64));
 
     if let Err(err) = fs::move_path(
         state,
@@ -198,7 +261,7 @@ pub fn transfer(state: &AppState, req: FileTransferRequest) -> Result<FileTransf
             source: destination_staging.clone(),
             destination: req.destination_path.clone(),
             overwrite: req.overwrite,
-            timeout_ms: Some(timeout_ms),
+            timeout_ms: Some(move_timeout_ms),
         },
     ) {
         cleanup_staging(
@@ -206,7 +269,6 @@ pub fn transfer(state: &AppState, req: FileTransferRequest) -> Result<FileTransf
             &destination_target,
             destination_config,
             &destination_staging,
-            timeout,
         );
         return Err(err);
     }
@@ -223,6 +285,27 @@ pub fn transfer(state: &AppState, req: FileTransferRequest) -> Result<FileTransf
     })
 }
 
+fn build_local_rsync_args(
+    remote_shell: String,
+    source: String,
+    destination: String,
+) -> Vec<String> {
+    vec![
+        "--perms".to_string(),
+        "--times".to_string(),
+        "--no-links".to_string(),
+        "--no-devices".to_string(),
+        "--no-specials".to_string(),
+        "--protect-args".to_string(),
+        "--quiet".to_string(),
+        "-e".to_string(),
+        remote_shell,
+        "--".to_string(),
+        source,
+        destination,
+    ]
+}
+
 fn transfer_local_ssh(
     state: &AppState,
     local_is_source: bool,
@@ -230,9 +313,11 @@ fn transfer_local_ssh(
     remote: &SshTargetConfig,
     source_path: &str,
     destination_staging: &str,
-    timeout: Duration,
+    deadline: Instant,
 ) -> Result<(String, String, bool)> {
-    let remote_shell = ssh::rsync_shell_command(&state.ssh_sessions, remote_name, remote, timeout)?;
+    let remaining = remaining_until(deadline, "rsync file transfer")?;
+    let remote_shell =
+        ssh::rsync_shell_command(&state.ssh_sessions, remote_name, remote, remaining)?;
     let remote_host = remote_host(remote);
     let (source, destination, direction) = if local_is_source {
         (
@@ -248,20 +333,12 @@ fn transfer_local_ssh(
         )
     };
 
-    let rsync_args = vec![
-        "-a".to_string(),
-        "--protect-args".to_string(),
-        "--quiet".to_string(),
-        "-e".to_string(),
-        remote_shell,
-        "--".to_string(),
-        source.clone(),
-        destination.clone(),
-    ];
+    let rsync_args = build_local_rsync_args(remote_shell, source.clone(), destination.clone());
 
     // rsync is optional on configured transfer hosts; use
     // scp when it is missing or lacks the required options.
-    match run_process("rsync", &rsync_args, timeout) {
+    let rsync_remaining = remaining_until(deadline, "rsync file transfer")?;
+    match run_process("rsync", &rsync_args, rsync_remaining) {
         Ok(output) if !output.timed_out && output.exit_code == Some(0) => {
             return Ok(("rsync".to_string(), direction.to_string(), true));
         }
@@ -280,13 +357,27 @@ fn transfer_local_ssh(
         _ => {}
     }
 
+    // Remove any partial staging artifact left by rsync before attempting scp fallback.
+    if local_is_source {
+        cleanup_remote_staging(state, remote_name, remote, destination_staging);
+    } else {
+        let _ = std_fs::remove_file(destination_staging);
+    }
+
+    let scp_setup_remaining = remaining_until(deadline, "scp fallback file transfer")?;
     let scp_args = build_local_scp_args(
-        ssh::scp_client_args(&state.ssh_sessions, remote_name, remote, timeout)?,
+        ssh::scp_client_args(
+            &state.ssh_sessions,
+            remote_name,
+            remote,
+            scp_setup_remaining,
+        )?,
         source,
         destination,
     );
 
-    let output = run_process("scp", &scp_args, timeout).map_err(Error::Io)?;
+    let scp_remaining = remaining_until(deadline, "scp fallback file transfer")?;
+    let output = run_process("scp", &scp_args, scp_remaining).map_err(Error::Io)?;
     if output.timed_out {
         return Err(Error::Tool(
             "scp fallback file transfer timed out".to_string(),
@@ -325,7 +416,7 @@ fn transfer_ssh_to_ssh_direct(
     destination_name: &str,
     destination: &SshTargetConfig,
     destination_staging: &str,
-    timeout: Duration,
+    deadline: Instant,
 ) -> Result<(String, String, bool)> {
     let mut failures = Vec::new();
 
@@ -337,13 +428,32 @@ fn transfer_ssh_to_ssh_direct(
         ("scp", "push"),
         ("scp", "pull"),
     ] {
-        cleanup_remote_staging(
-            state,
-            destination_name,
-            destination,
-            destination_staging,
-            timeout,
-        );
+        let remaining = match deadline.checked_duration_since(Instant::now()) {
+            Some(remaining) if !remaining.is_zero() => remaining,
+            _ => {
+                failures.push(AttemptFailure {
+                    method,
+                    direction,
+                    diagnostic: "timed out before attempt".to_string(),
+                });
+                break;
+            }
+        };
+
+        cleanup_remote_staging(state, destination_name, destination, destination_staging);
+
+        let attempt_timeout = match deadline.checked_duration_since(Instant::now()) {
+            Some(remaining) if !remaining.is_zero() => remaining,
+            _ => {
+                let _ = remaining;
+                failures.push(AttemptFailure {
+                    method,
+                    direction,
+                    diagnostic: "timed out".to_string(),
+                });
+                break;
+            }
+        };
 
         let attempt = match (method, direction) {
             ("rsync", "push") => remote_rsync(
@@ -354,7 +464,7 @@ fn transfer_ssh_to_ssh_direct(
                 destination,
                 destination_staging,
                 true,
-                timeout,
+                attempt_timeout,
             ),
             ("rsync", "pull") => remote_rsync(
                 state,
@@ -364,7 +474,7 @@ fn transfer_ssh_to_ssh_direct(
                 source,
                 source_path,
                 false,
-                timeout,
+                attempt_timeout,
             ),
             ("scp", "push") => remote_scp(
                 state,
@@ -374,7 +484,7 @@ fn transfer_ssh_to_ssh_direct(
                 destination,
                 destination_staging,
                 true,
-                timeout,
+                attempt_timeout,
             ),
             ("scp", "pull") => remote_scp(
                 state,
@@ -384,7 +494,7 @@ fn transfer_ssh_to_ssh_direct(
                 source,
                 source_path,
                 false,
-                timeout,
+                attempt_timeout,
             ),
             _ => unreachable!(),
         };
@@ -431,28 +541,12 @@ fn remote_rsync(
     let peer_host = remote_host(peer);
     let remote_shell = remote_shell_command(peer, timeout);
     let push_flag = if push { "1" } else { "0" };
-    let script = r#"
-local_path=$1
-peer_path=$2
-peer_host=$3
-remote_shell=$4
-push=$5
-if ! command -v rsync >/dev/null 2>&1; then
-    printf '%s\n' 'rsync is not installed on transfer initiator' >&2
-    exit 127
-fi
-if [ "$push" = 1 ]; then
-    exec rsync -a --protect-args --quiet -e "$remote_shell" -- "$local_path" "$peer_host:$peer_path"
-else
-    exec rsync -a --protect-args --quiet -e "$remote_shell" -- "$peer_host:$peer_path" "$local_path"
-fi
-"#;
 
     let output = ssh::run_script(
         &state.ssh_sessions,
         initiator_name,
         initiator,
-        script,
+        REMOTE_RSYNC_SCRIPT,
         &[
             local_path,
             peer_path,
@@ -484,41 +578,23 @@ fn remote_scp(
     push: bool,
     timeout: Duration,
 ) -> std::result::Result<(), String> {
-    let peer_host = remote_host(peer);
-    let peer_port = peer.port.to_string();
+    let peer_spec = format!("{}:{peer_path}", remote_host(peer));
     let push_flag = if push { "1" } else { "0" };
-    let connect_timeout = timeout.as_secs().clamp(1, 600).to_string();
-    let script = r#"
-local_path=$1
-peer_path=$2
-peer_host=$3
-peer_port=$4
-push=$5
-connect_timeout=$6
-if ! command -v scp >/dev/null 2>&1; then
-    printf '%s\n' 'scp is not installed on transfer initiator' >&2
-    exit 127
-fi
-if [ "$push" = 1 ]; then
-    exec scp -B -q -p -o "ConnectTimeout=$connect_timeout" -P "$peer_port" -- "$local_path" "$peer_host:$peer_path"
-else
-    exec scp -B -q -p -o "ConnectTimeout=$connect_timeout" -P "$peer_port" -- "$peer_host:$peer_path" "$local_path"
-fi
-"#;
+    let peer_args = remote_peer_ssh_args(peer, timeout, true);
+    let mut script_args: Vec<&str> = Vec::with_capacity(3 + peer_args.len());
+    script_args.push(local_path);
+    script_args.push(peer_spec.as_str());
+    script_args.push(push_flag);
+    for arg in &peer_args {
+        script_args.push(arg.as_str());
+    }
 
     let output = ssh::run_script(
         &state.ssh_sessions,
         initiator_name,
         initiator,
-        script,
-        &[
-            local_path,
-            peer_path,
-            peer_host.as_str(),
-            peer_port.as_str(),
-            push_flag,
-            connect_timeout.as_str(),
-        ],
+        REMOTE_SCP_SCRIPT,
+        &script_args,
         timeout,
     )
     .map_err(|err| err.to_string())?;
@@ -532,17 +608,57 @@ fi
     Err(raw_diagnostic(&output))
 }
 
-fn remote_shell_command(peer: &SshTargetConfig, timeout: Duration) -> String {
+fn remote_peer_ssh_args(peer: &SshTargetConfig, timeout: Duration, for_scp: bool) -> Vec<String> {
     let connect_timeout = timeout.as_secs().clamp(1, 600);
-    let mut parts = vec![
-        "ssh".to_string(),
+    let mut args = vec![
         "-o".to_string(),
         "BatchMode=yes".to_string(),
         "-o".to_string(),
         format!("ConnectTimeout={connect_timeout}"),
-        "-p".to_string(),
+        if for_scp {
+            "-P".to_string()
+        } else {
+            "-p".to_string()
+        },
         peer.port.to_string(),
     ];
+
+    if let Some(identity_file) = &peer.identity_file {
+        args.push("-i".to_string());
+        args.push(identity_file.display().to_string());
+    }
+
+    let mut index = 0;
+    while index < peer.extra_args.len() {
+        let arg = &peer.extra_args[index];
+        if for_scp && arg == "-J" && index + 1 < peer.extra_args.len() {
+            args.push("-o".to_string());
+            args.push(format!("ProxyJump={}", peer.extra_args[index + 1]));
+            index += 2;
+            continue;
+        }
+        if for_scp && arg.starts_with("-J") && arg.len() > 2 {
+            args.push("-o".to_string());
+            args.push(format!("ProxyJump={}", &arg[2..]));
+            index += 1;
+            continue;
+        }
+        if for_scp && arg == "-p" && index + 1 < peer.extra_args.len() {
+            args.push("-P".to_string());
+            args.push(peer.extra_args[index + 1].clone());
+            index += 2;
+            continue;
+        }
+        args.push(arg.clone());
+        index += 1;
+    }
+
+    args
+}
+
+fn remote_shell_command(peer: &SshTargetConfig, timeout: Duration) -> String {
+    let mut parts = vec!["ssh".to_string()];
+    parts.extend(remote_peer_ssh_args(peer, timeout, false));
     parts
         .drain(..)
         .map(|part| crate::core::util::shell_quote(&part))
@@ -558,8 +674,8 @@ fn ensure_regular_source(
     timeout: Duration,
 ) -> Result<()> {
     let regular = match (target, config) {
-        (TargetId::Local, TargetConfig::Local(_)) => std_fs::metadata(path)
-            .map(|metadata| metadata.is_file())
+        (TargetId::Local, TargetConfig::Local(_)) => std_fs::symlink_metadata(path)
+            .map(|metadata| metadata.file_type().is_file())
             .map_err(Error::Io)?,
         (TargetId::Ssh(name), TargetConfig::Ssh(ssh_config)) => {
             ssh::is_regular_file(&state.ssh_sessions, name, ssh_config, path, timeout)?
@@ -617,19 +733,13 @@ fn sibling_staging_path(destination: &str) -> Result<String> {
         .ok_or_else(|| Error::Tool("destination staging path is not valid UTF-8".to_string()))
 }
 
-fn cleanup_staging(
-    state: &AppState,
-    target: &TargetId,
-    config: &TargetConfig,
-    path: &str,
-    timeout: Duration,
-) {
+fn cleanup_staging(state: &AppState, target: &TargetId, config: &TargetConfig, path: &str) {
     match (target, config) {
         (TargetId::Local, TargetConfig::Local(_)) => {
             let _ = std_fs::remove_file(path);
         }
         (TargetId::Ssh(name), TargetConfig::Ssh(ssh_config)) => {
-            let _ = ssh::remove_file(&state.ssh_sessions, name, ssh_config, path, timeout);
+            cleanup_remote_staging(state, name, ssh_config, path);
         }
         _ => {}
     }
@@ -640,9 +750,55 @@ fn cleanup_remote_staging(
     target_name: &str,
     target: &SshTargetConfig,
     path: &str,
-    timeout: Duration,
 ) {
-    let _ = ssh::remove_file(&state.ssh_sessions, target_name, target, path, timeout);
+    let _ = ssh::remove_file(
+        &state.ssh_sessions,
+        target_name,
+        target,
+        path,
+        STAGING_CLEANUP_TIMEOUT,
+    );
+}
+
+fn spawn_bounded_reader(
+    mut reader: impl Read + Send + 'static,
+    max_bytes: usize,
+) -> thread::JoinHandle<Vec<u8>> {
+    thread::spawn(move || {
+        let mut captured = Vec::new();
+        let mut scratch = [0_u8; 8192];
+        loop {
+            match reader.read(&mut scratch) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let remaining = max_bytes.saturating_sub(captured.len());
+                    if remaining > 0 {
+                        captured.extend_from_slice(&scratch[..remaining.min(n)]);
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        captured
+    })
+}
+
+fn terminate_process_group(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        if let Ok(pgid) = libc::pid_t::try_from(child.id()) {
+            // SAFETY: spawned transfer processes run in their own process group with pgid == child pid.
+            let result = unsafe { libc::kill(-pgid, libc::SIGKILL) };
+            if result == 0 {
+                return;
+            }
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() == Some(libc::ESRCH) {
+                return;
+            }
+        }
+    }
+    let _ = child.kill();
 }
 
 fn run_process(
@@ -650,14 +806,26 @@ fn run_process(
     args: &[String],
     timeout: Duration,
 ) -> std::io::Result<ProcessOutput> {
-    let mut stdout_file = tempfile::tempfile()?;
-    let mut stderr_file = tempfile::tempfile()?;
-    let mut child = Command::new(program)
+    let mut command = Command::new(program);
+    command
         .args(args)
         .stdin(Stdio::null())
-        .stdout(Stdio::from(stdout_file.try_clone()?))
-        .stderr(Stdio::from(stderr_file.try_clone()?))
-        .spawn()?;
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        command.process_group(0);
+    }
+
+    let mut child = command.spawn()?;
+    let stdout_handle = child
+        .stdout
+        .take()
+        .map(|pipe| spawn_bounded_reader(pipe, MAX_PROCESS_OUTPUT_BYTES));
+    let stderr_handle = child
+        .stderr
+        .take()
+        .map(|pipe| spawn_bounded_reader(pipe, MAX_PROCESS_OUTPUT_BYTES));
 
     let started = Instant::now();
     let mut timed_out = false;
@@ -667,18 +835,18 @@ fn run_process(
         }
         if started.elapsed() >= timeout {
             timed_out = true;
-            let _ = child.kill();
+            terminate_process_group(&mut child);
             break child.wait()?.code();
         }
         thread::sleep(Duration::from_millis(10));
     };
 
-    stdout_file.seek(SeekFrom::Start(0))?;
-    stderr_file.seek(SeekFrom::Start(0))?;
-    let mut stdout = Vec::new();
-    let mut stderr = Vec::new();
-    stdout_file.read_to_end(&mut stdout)?;
-    stderr_file.read_to_end(&mut stderr)?;
+    let stdout = stdout_handle
+        .and_then(|handle| handle.join().ok())
+        .unwrap_or_default();
+    let stderr = stderr_handle
+        .and_then(|handle| handle.join().ok())
+        .unwrap_or_default();
 
     Ok(ProcessOutput {
         exit_code,
@@ -737,6 +905,29 @@ fn raw_diagnostic(output: &crate::tooling::exec::RawExecOutput) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
+
+    fn sample_ssh_config() -> SshTargetConfig {
+        SshTargetConfig {
+            enabled: true,
+            host: "2001:db8::1".to_string(),
+            port: 2222,
+            user: Some("alice".to_string()),
+            identity_file: Some(PathBuf::from("/home/alice/.ssh/id_ed25519")),
+            control_master: true,
+            control_persist_secs: 60,
+            extra_args: vec![
+                "-o".to_string(),
+                "StrictHostKeyChecking=yes".to_string(),
+                "-o".to_string(),
+                "UserKnownHostsFile=/etc/ssh/known_hosts".to_string(),
+                "-J".to_string(),
+                "bastion.example.com".to_string(),
+            ],
+            shell: None,
+            policy: Default::default(),
+        }
+    }
 
     #[test]
     fn staging_path_stays_next_to_destination() {
@@ -746,18 +937,7 @@ mod tests {
 
     #[test]
     fn remote_host_brackets_ipv6() {
-        let ssh = SshTargetConfig {
-            enabled: true,
-            host: "2001:db8::1".to_string(),
-            port: 22,
-            user: Some("alice".to_string()),
-            identity_file: None,
-            control_master: true,
-            control_persist_secs: 60,
-            extra_args: Vec::new(),
-            shell: None,
-            policy: Default::default(),
-        };
+        let ssh = sample_ssh_config();
         assert_eq!(remote_host(&ssh), "alice@[2001:db8::1]");
     }
 
@@ -770,6 +950,149 @@ mod tests {
             timed_out: false,
         };
         assert!(rsync_is_unsupported(&output));
+    }
+
+    #[test]
+    fn rsync_args_and_script_refuse_symlink_and_device_preservation() {
+        let local_args = build_local_rsync_args(
+            "ssh".to_string(),
+            "/tmp/src.bin".to_string(),
+            "host:/tmp/dst.bin".to_string(),
+        );
+        assert!(!local_args.contains(&"-a".to_string()));
+        assert!(local_args.contains(&"--no-links".to_string()));
+        assert!(local_args.contains(&"--no-devices".to_string()));
+        assert!(local_args.contains(&"--no-specials".to_string()));
+
+        assert!(!REMOTE_RSYNC_SCRIPT.contains("rsync -a"));
+        assert!(REMOTE_RSYNC_SCRIPT.contains("--no-links"));
+        assert!(REMOTE_RSYNC_SCRIPT.contains("--no-devices"));
+        assert!(REMOTE_RSYNC_SCRIPT.contains("--no-specials"));
+    }
+
+    #[test]
+    fn ssh_to_ssh_peer_args_forward_identity_host_key_and_proxy_jump() {
+        let peer = sample_ssh_config();
+
+        let ssh_cmd = remote_shell_command(&peer, Duration::from_secs(30));
+        assert!(ssh_cmd.contains("BatchMode=yes"));
+        assert!(ssh_cmd.contains("ConnectTimeout=30"));
+        assert!(ssh_cmd.contains("-p 2222"));
+        assert!(ssh_cmd.contains("-i /home/alice/.ssh/id_ed25519"));
+        assert!(ssh_cmd.contains("StrictHostKeyChecking=yes"));
+        assert!(ssh_cmd.contains("UserKnownHostsFile=/etc/ssh/known_hosts"));
+        assert!(ssh_cmd.contains("-J bastion.example.com"));
+
+        let mut spaced_peer = sample_ssh_config();
+        spaced_peer.identity_file = Some(PathBuf::from("/home/alice/my keys/id ed25519"));
+        let spaced_cmd = remote_shell_command(&spaced_peer, Duration::from_secs(30));
+        assert!(spaced_cmd.contains("-i '/home/alice/my keys/id ed25519'"));
+
+        let scp_args = remote_peer_ssh_args(&peer, Duration::from_secs(30), true);
+        assert!(scp_args.windows(2).any(|pair| pair == ["-P", "2222"]));
+        assert!(scp_args
+            .windows(2)
+            .any(|pair| pair == ["-i", "/home/alice/.ssh/id_ed25519"]));
+        assert!(scp_args
+            .windows(2)
+            .any(|pair| pair == ["-o", "StrictHostKeyChecking=yes"]));
+        assert!(scp_args
+            .windows(2)
+            .any(|pair| pair == ["-o", "UserKnownHostsFile=/etc/ssh/known_hosts"]));
+        assert!(scp_args
+            .windows(2)
+            .any(|pair| pair == ["-o", "ProxyJump=bastion.example.com"]));
+    }
+
+    #[test]
+    fn validates_transfer_timeout_bounds() {
+        assert!(resolve_timeout(Some(0), 30_000).is_err());
+        assert!(resolve_timeout(Some(u64::MAX), 30_000).is_err());
+        assert_eq!(resolve_timeout(Some(5_000), 30_000).unwrap().0, 5_000);
+        assert_eq!(resolve_timeout(None, 30_000).unwrap().0, 30_000);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_regular_source_rejects_local_symlinks() {
+        use crate::core::config::{Config, LocalTargetConfig, PolicyConfig};
+        use std::os::unix::fs::symlink;
+        use tempfile::tempdir;
+
+        let dir = tempdir().unwrap();
+        let regular = dir.path().join("regular.txt");
+        let link = dir.path().join("link.txt");
+        std_fs::write(&regular, b"hello").unwrap();
+        symlink(&regular, &link).unwrap();
+
+        let mut config = Config::default();
+        config.server.runtime_dir = dir.path().join("runtime");
+        config.server.oauth_state_file = None;
+        config.activity.enabled = false;
+        let local_cfg = TargetConfig::Local(LocalTargetConfig {
+            enabled: true,
+            shell: None,
+            policy: PolicyConfig {
+                allow_file_read: true,
+                allowed_roots: vec![dir.path().to_string_lossy().to_string()],
+                ..Default::default()
+            },
+        });
+        config
+            .targets
+            .insert("local".to_string(), local_cfg.clone());
+        let state = AppState::new(config).unwrap();
+
+        ensure_regular_source(
+            &state,
+            &TargetId::Local,
+            &local_cfg,
+            &regular.to_string_lossy(),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+
+        let err = ensure_regular_source(
+            &state,
+            &TargetId::Local,
+            &local_cfg,
+            &link.to_string_lossy(),
+            Duration::from_secs(5),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("not a regular file"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_process_kills_process_group_on_timeout_and_bounds_output() {
+        // 1. Timeout must terminate background grandchild holding stdout open.
+        let started = Instant::now();
+        let out = run_process(
+            "/bin/sh",
+            &["-c".to_string(), "sleep 5 & wait".to_string()],
+            Duration::from_millis(80),
+        )
+        .unwrap();
+        assert!(out.timed_out);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "process group kill should prevent waiting on grandchild sleep"
+        );
+
+        // 2. Output capture must be bounded by MAX_PROCESS_OUTPUT_BYTES.
+        let out = run_process(
+            "/bin/sh",
+            &[
+                "-c".to_string(),
+                "dd if=/dev/zero bs=1024 count=256 2>/dev/null".to_string(),
+            ],
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert!(!out.timed_out);
+        assert_eq!(out.exit_code, Some(0));
+        assert_eq!(out.stdout.len(), MAX_PROCESS_OUTPUT_BYTES);
     }
 
     #[test]

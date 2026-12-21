@@ -158,6 +158,7 @@ pub struct FileWriteResponse {
     pub new_sha256: String,
     pub bytes: usize,
     pub encoding: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub diff: String,
 }
 
@@ -180,10 +181,14 @@ pub struct FileDeleteResponse {
     pub path: String,
     pub deleted: bool,
     pub written: bool,
-    pub old_sha256: String,
-    pub bytes: usize,
-    pub encoding: String,
-    pub content: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub old_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub encoding: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

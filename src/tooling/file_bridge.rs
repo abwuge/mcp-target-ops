@@ -162,19 +162,21 @@ pub fn export(state: &AppState, req: FileExportRequest) -> Result<FileExportResp
     let timeout_ms = req
         .timeout_ms
         .unwrap_or_else(|| policy::target_policy(config).default_timeout_ms);
-    let bytes = fs::read_bytes(
+    let bytes = fs::read_bytes_bounded(
         state,
         &target,
         config,
         &req.path,
         Duration::from_millis(timeout_ms),
-    )?;
-    if bytes.len() > limit {
-        return Err(Error::Tool(format!(
-            "file exceeds export limit: {} bytes > {limit} bytes",
-            bytes.len()
-        )));
-    }
+        limit,
+    )
+    .map_err(|err| {
+        if err.to_string().contains("exceeds maximum readable size") {
+            Error::Tool(format!("file exceeds export limit: > {limit} bytes"))
+        } else {
+            err
+        }
+    })?;
 
     let file_name = Path::new(&req.path)
         .file_name()
@@ -319,19 +321,26 @@ fn import_descriptor(file: &Value) -> Result<ImportDescriptor> {
     })
 }
 
-fn download_bytes(url: &str, limit: usize, timeout_ms: u64) -> Result<Vec<u8>> {
-    let parsed = validate_download_url(url)?;
-    let pinned_dns = resolve_public_download_addrs(&parsed)?;
-
+fn build_download_client(
+    timeout_ms: u64,
+    pinned_dns: Option<&(String, Vec<SocketAddr>)>,
+) -> Result<Client> {
     let mut builder = Client::builder()
+        .no_proxy()
         .redirect(Policy::none())
         .timeout(Duration::from_millis(timeout_ms));
     if let Some((host, addrs)) = pinned_dns {
-        builder = builder.resolve_to_addrs(&host, &addrs);
+        builder = builder.resolve_to_addrs(host, addrs);
     }
-    let client = builder
+    builder
         .build()
-        .map_err(|err| Error::Tool(format!("build file download client: {err}")))?;
+        .map_err(|err| Error::Tool(format!("build file download client: {err}")))
+}
+
+fn download_bytes(url: &str, limit: usize, timeout_ms: u64) -> Result<Vec<u8>> {
+    let parsed = validate_download_url(url)?;
+    let pinned_dns = resolve_public_download_addrs(&parsed)?;
+    let client = build_download_client(timeout_ms, pinned_dns.as_ref())?;
     let mut response = client
         .get(parsed)
         .send()
@@ -501,19 +510,23 @@ fn read_local_connector_file(state: &AppState, path: &str, limit: usize) -> Resu
         FileAccess::Read,
         crate::core::target::TargetSource::Explicit,
     )?;
-    let bytes = fs::read_bytes(
+    fs::read_bytes_bounded(
         state,
         &target,
         config,
         path,
         Duration::from_millis(policy::target_policy(config).default_timeout_ms),
-    )?;
-    if bytes.len() > limit {
-        return Err(Error::Tool(format!(
-            "connector file exceeds import limit of {limit} bytes"
-        )));
-    }
-    Ok(bytes)
+        limit,
+    )
+    .map_err(|err| {
+        if err.to_string().contains("exceeds maximum readable size") {
+            Error::Tool(format!(
+                "connector file exceeds import limit of {limit} bytes"
+            ))
+        } else {
+            err
+        }
+    })
 }
 
 fn validate_mime_type(value: &str) -> Result<()> {
@@ -778,6 +791,149 @@ mod tests {
         assert!(
             matches!(local_err, Error::Policy(_)),
             "expected Policy error before local read, got: {local_err:?}"
+        );
+    }
+
+    #[test]
+    fn export_and_local_connector_enforce_bounded_regular_file_reads() {
+        use crate::core::config::{Config, LocalTargetConfig, PolicyConfig, TargetConfig};
+        use tempfile::tempdir;
+
+        let temp = tempdir().unwrap();
+        let allowed_dir = temp.path().join("allowed");
+        std::fs::create_dir_all(&allowed_dir).unwrap();
+        let big_file = allowed_dir.join("big.bin");
+        std::fs::write(&big_file, vec![b'a'; 64]).unwrap();
+
+        let mut config = Config::default();
+        config.server.runtime_dir = temp.path().join("runtime");
+        config.server.public_base_url = Some("http://127.0.0.1:8080".to_string());
+        config.server.oauth_state_file = None;
+        config.activity.enabled = false;
+        config.targets.insert(
+            "local".to_string(),
+            TargetConfig::Local(LocalTargetConfig {
+                enabled: true,
+                shell: None,
+                policy: PolicyConfig {
+                    allow_file_read: true,
+                    allow_file_write: true,
+                    allowed_roots: vec![allowed_dir.to_string_lossy().to_string()],
+                    ..Default::default()
+                },
+            }),
+        );
+        let state = AppState::new(config).unwrap();
+
+        let export_err = export(
+            &state,
+            FileExportRequest {
+                target: Some("local".to_string()),
+                path: big_file.to_string_lossy().to_string(),
+                mime_type: None,
+                link_ttl_secs: None,
+                single_use: None,
+                max_bytes: Some(16),
+                timeout_ms: None,
+            },
+        )
+        .unwrap_err();
+        assert!(export_err.to_string().contains("exceeds export limit"));
+
+        let import_err =
+            read_local_connector_file(&state, &big_file.to_string_lossy(), 16).unwrap_err();
+        assert!(import_err.to_string().contains("exceeds import limit"));
+
+        let dir_err =
+            read_local_connector_file(&state, &allowed_dir.to_string_lossy(), 1024).unwrap_err();
+        assert!(dir_err.to_string().contains("not a regular file"));
+
+        #[cfg(unix)]
+        {
+            use std::process::Command;
+            let fifo = allowed_dir.join("bridge.fifo");
+            assert!(Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success());
+            let fifo_err =
+                read_local_connector_file(&state, &fifo.to_string_lossy(), 1024).unwrap_err();
+            assert!(fifo_err.to_string().contains("not a regular file"));
+        }
+    }
+
+    #[test]
+    fn download_client_ignores_http_proxy_env_vars() {
+        use std::net::TcpListener;
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+
+        struct EnvGuard {
+            key: &'static str,
+            prev: Option<std::ffi::OsString>,
+        }
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                match &self.prev {
+                    Some(val) => std::env::set_var(self.key, val),
+                    None => std::env::remove_var(self.key),
+                }
+            }
+        }
+
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        proxy_listener.set_nonblocking(true).unwrap();
+
+        let proxy_hit = Arc::new(AtomicBool::new(false));
+        let hit_clone = Arc::clone(&proxy_hit);
+        let done = Arc::new(AtomicBool::new(false));
+        let done_clone = Arc::clone(&done);
+        let handle = std::thread::spawn(move || {
+            while !done_clone.load(Ordering::Acquire) {
+                if proxy_listener.accept().is_ok() {
+                    hit_clone.store(true, Ordering::Release);
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+
+        // Reserve a closed localhost port to pin DNS to, so the request fails fast locally
+        // unless it erroneously dials the configured proxy.
+        let closed_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_addr = closed_listener.local_addr().unwrap();
+        drop(closed_listener);
+
+        let proxy_url = format!("http://{proxy_addr}");
+        let _guard_http = EnvGuard {
+            key: "HTTP_PROXY",
+            prev: std::env::var_os("HTTP_PROXY"),
+        };
+        let _guard_https = EnvGuard {
+            key: "HTTPS_PROXY",
+            prev: std::env::var_os("HTTPS_PROXY"),
+        };
+        std::env::set_var("HTTP_PROXY", &proxy_url);
+        std::env::set_var("HTTPS_PROXY", &proxy_url);
+
+        let pinned = ("proxy-bypass-test.invalid".to_string(), vec![closed_addr]);
+        let client = build_download_client(1000, Some(&pinned)).unwrap();
+        let _ = client
+            .get(format!(
+                "http://proxy-bypass-test.invalid:{}/probe",
+                closed_addr.port()
+            ))
+            .send();
+
+        done.store(true, Ordering::Release);
+        let _ = handle.join();
+        assert!(
+            !proxy_hit.load(Ordering::Acquire),
+            "download client must ignore HTTP_PROXY/HTTPS_PROXY via no_proxy()"
         );
     }
 }

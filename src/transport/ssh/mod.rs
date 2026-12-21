@@ -2,7 +2,8 @@ mod files;
 mod session;
 
 pub use self::files::{
-    file_exists, file_mode, is_regular_file, move_path, read_file, remove_file, write_file,
+    file_exists, file_mode, is_regular_file, move_path, read_file, read_file_bounded, remove_file,
+    write_file,
 };
 pub use self::session::SshSessionRegistry;
 

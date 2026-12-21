@@ -5,6 +5,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, Deserialize)]
 pub struct ExecRequest {
     #[serde(default)]
@@ -129,6 +130,7 @@ pub struct RawExecOutput {
     pub timed_out: bool,
 }
 
+#[allow(dead_code)]
 pub(crate) fn run_to_completion(state: &AppState, req: ExecRequest) -> Result<ExecResponse> {
     let output = state.jobs.run_foreground(
         state,

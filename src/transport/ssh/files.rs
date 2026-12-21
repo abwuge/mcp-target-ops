@@ -6,6 +6,34 @@ use crate::core::{
 };
 use std::time::Duration;
 
+const READ_FILE_BOUNDED_SCRIPT: &str = r#"
+p=$1
+max_bytes=$2
+read_limit=$3
+if [ ! -e "$p" ]; then
+    printf "%s\n" "path does not exist: $p" >&2
+    exit 2
+fi
+if [ ! -f "$p" ]; then
+    printf "%s\n" "path is not a regular file: $p" >&2
+    exit 3
+fi
+size=$(stat -L -c "%s" -- "$p" 2>/dev/null || stat -L -f "%z" -- "$p" 2>/dev/null || printf "")
+case "$size" in
+    ''|*[!0-9]*) ;;
+    *)
+        if [ "$size" -gt "$max_bytes" ]; then
+            printf "%s\n" "file exceeds maximum readable size of $max_bytes bytes: $size bytes" >&2
+            exit 4
+        fi
+        ;;
+esac
+head -c "$read_limit" < "$p"
+"#;
+
+const IS_REGULAR_FILE_SCRIPT: &str =
+    r#"if [ -f "$1" ] && [ ! -L "$1" ]; then exit 0; else exit 1; fi"#;
+
 pub fn read_file(
     sessions: &SshSessionRegistry,
     target_name: &str,
@@ -28,6 +56,47 @@ pub fn read_file(
             "remote read failed: {}",
             String::from_utf8_lossy(&output.stderr)
         )))
+    }
+}
+
+pub fn read_file_bounded(
+    sessions: &SshSessionRegistry,
+    target_name: &str,
+    ssh: &SshTargetConfig,
+    path: &str,
+    max_bytes: usize,
+    timeout: Duration,
+) -> Result<Vec<u8>> {
+    let max_bytes_arg = max_bytes.to_string();
+    let read_limit_arg = max_bytes.saturating_add(1).to_string();
+    let output = run_script(
+        sessions,
+        target_name,
+        ssh,
+        READ_FILE_BOUNDED_SCRIPT,
+        &[path, max_bytes_arg.as_str(), read_limit_arg.as_str()],
+        timeout,
+    )?;
+    if output.timed_out {
+        return Err(Error::Tool(format!("remote read timed out for {path}")));
+    }
+    match output.exit_code {
+        Some(0) => {
+            if output.stdout.len() > max_bytes {
+                return Err(Error::Tool(format!(
+                    "file exceeds maximum readable size of {max_bytes} bytes"
+                )));
+            }
+            Ok(output.stdout)
+        }
+        Some(3) => Err(Error::Tool(format!("path is not a regular file: {path}"))),
+        Some(4) => Err(Error::Tool(format!(
+            "file exceeds maximum readable size of {max_bytes} bytes"
+        ))),
+        _ => Err(Error::Tool(format!(
+            "remote read failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        ))),
     }
 }
 
@@ -204,7 +273,7 @@ pub fn is_regular_file(
         sessions,
         target_name,
         ssh,
-        r#"if [ -f "$1" ]; then exit 0; else exit 1; fi"#,
+        IS_REGULAR_FILE_SCRIPT,
         &[path],
         timeout,
     )?;
@@ -292,7 +361,10 @@ fn append_printf_chunks(script: &mut String, bytes: &[u8]) {
 
 #[cfg(test)]
 mod tests {
-    use super::{build_write_file_script, FILE_MODE_SCRIPT, MOVE_PATH_SCRIPT};
+    use super::{
+        build_write_file_script, FILE_MODE_SCRIPT, IS_REGULAR_FILE_SCRIPT, MOVE_PATH_SCRIPT,
+        READ_FILE_BOUNDED_SCRIPT,
+    };
 
     #[test]
     fn write_file_script_hardens_directory_guard_delimiters_and_dangling_mode() {
@@ -462,5 +534,73 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
         assert_eq!(fs::read(&keep).unwrap(), b"payload");
+
+        // 7. is_regular_file accepts regular files and explicitly rejects symlinks and directories.
+        let link_to_regular = dir.path().join("link-to-keep.txt");
+        symlink(&keep, &link_to_regular).unwrap();
+        let regular_check = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(IS_REGULAR_FILE_SCRIPT)
+            .arg("sh")
+            .arg(&keep)
+            .output()
+            .unwrap();
+        assert!(regular_check.status.success());
+
+        let symlink_check = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(IS_REGULAR_FILE_SCRIPT)
+            .arg("sh")
+            .arg(&link_to_regular)
+            .output()
+            .unwrap();
+        assert_eq!(symlink_check.status.code(), Some(1));
+
+        let dir_check = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(IS_REGULAR_FILE_SCRIPT)
+            .arg("sh")
+            .arg(&existing_dir)
+            .output()
+            .unwrap();
+        assert_eq!(dir_check.status.code(), Some(1));
+
+        // 8. read_file_bounded enforces regular file check and byte limit without blocking on FIFOs.
+        let ok_read = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(READ_FILE_BOUNDED_SCRIPT)
+            .arg("sh")
+            .arg(&keep)
+            .arg("16")
+            .arg("17")
+            .output()
+            .unwrap();
+        assert!(ok_read.status.success());
+        assert_eq!(ok_read.stdout, b"payload");
+
+        let oversized_read = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(READ_FILE_BOUNDED_SCRIPT)
+            .arg("sh")
+            .arg(&keep)
+            .arg("4")
+            .arg("5")
+            .output()
+            .unwrap();
+        assert_eq!(oversized_read.status.code(), Some(4));
+
+        let fifo = dir.path().join("pipe.fifo");
+        let mkfifo = Command::new("mkfifo").arg(&fifo).status().unwrap();
+        assert!(mkfifo.success());
+        let fifo_read = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(READ_FILE_BOUNDED_SCRIPT)
+            .arg("sh")
+            .arg(&fifo)
+            .arg("16")
+            .arg("17")
+            .output()
+            .unwrap();
+        assert_eq!(fifo_read.status.code(), Some(3));
     }
 }

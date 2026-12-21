@@ -2,13 +2,13 @@ mod backend;
 mod patch_format;
 mod types;
 
-pub(crate) use self::backend::{file_exists, file_mode, read_bytes, write_bytes};
+pub(crate) use self::backend::{file_exists, file_mode, read_bytes_bounded, write_bytes};
 pub use self::types::*;
 
 use super::edit::{apply_text_edits, unified_diff, EditOutcome};
 use crate::{
     core::{
-        config::TargetConfig,
+        config::{TargetConfig, FILE_TRANSFER_HARD_MAX_BYTES},
         error::{Error, Result},
         policy::{self, FileAccess},
         state::AppState,
@@ -21,6 +21,13 @@ use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use std::{collections::HashSet, fs, time::Duration};
 
 const MAX_BATCH_FILE_READS: usize = 32;
+const MAX_FS_READ_BYTES: usize = 16 * 1024 * 1024;
+
+fn max_fs_read_bytes(config: &TargetConfig) -> usize {
+    policy::target_policy(config)
+        .max_output_bytes
+        .clamp(MAX_FS_READ_BYTES, FILE_TRANSFER_HARD_MAX_BYTES)
+}
 
 #[derive(Debug)]
 struct PreparedFilePatch {
@@ -150,7 +157,14 @@ fn read_file_item(
     max_bytes: usize,
 ) -> Result<(FileReadItemResponse, usize)> {
     policy::check_file(target, config, &spec.path, FileAccess::Read, source)?;
-    let bytes = read_bytes(state, target, config, &spec.path, timeout)?;
+    let bytes = read_bytes_bounded(
+        state,
+        target,
+        config,
+        &spec.path,
+        timeout,
+        max_fs_read_bytes(config),
+    )?;
     let sha256 = sha256_hex(&bytes);
     let original_len = bytes.len();
     let (selected, start_line, end_line) =
@@ -195,13 +209,21 @@ fn require_revision(
 pub fn edit(state: &AppState, req: FileEditRequest) -> Result<FileEditResponse> {
     let (target, source) = state.resolve_target(req.target.as_deref())?;
     let config = state.get_target_config(&target)?;
+    policy::check_file(&target, config, &req.path, FileAccess::Read, source)?;
     policy::check_file(&target, config, &req.path, FileAccess::Write, source)?;
 
     let timeout = Duration::from_millis(
         req.timeout_ms
             .unwrap_or_else(|| policy::target_policy(config).default_timeout_ms),
     );
-    let original_bytes = read_bytes(state, &target, config, &req.path, timeout)?;
+    let original_bytes = read_bytes_bounded(
+        state,
+        &target,
+        config,
+        &req.path,
+        timeout,
+        max_fs_read_bytes(config),
+    )?;
     let original = String::from_utf8(original_bytes).map_err(|_| {
         Error::Tool("file_edit currently supports UTF-8 text files only".to_string())
     })?;
@@ -247,6 +269,11 @@ pub fn write(state: &AppState, req: FileWriteRequest) -> Result<FileWriteRespons
     let config = state.get_target_config(&target)?;
     policy::check_file(&target, config, &req.path, FileAccess::Write, source)?;
 
+    let can_read = policy::check_file(&target, config, &req.path, FileAccess::Read, source).is_ok();
+    if req.expected_revision.is_some() && !can_read {
+        policy::check_file(&target, config, &req.path, FileAccess::Read, source)?;
+    }
+
     let timeout = Duration::from_millis(
         req.timeout_ms
             .unwrap_or_else(|| policy::target_policy(config).default_timeout_ms),
@@ -260,8 +287,33 @@ pub fn write(state: &AppState, req: FileWriteRequest) -> Result<FileWriteRespons
     };
 
     let exists = file_exists(state, &target, config, &req.path, timeout)?;
-    let old_bytes = if exists {
-        Some(read_bytes(state, &target, config, &req.path, timeout)?)
+    if exists && !req.overwrite && req.expected_revision.is_none() {
+        return Err(Error::Tool(
+            "file already exists; supply expected_revision or overwrite=true".to_string(),
+        ));
+    }
+
+    let old_bytes = if exists && can_read {
+        if req.expected_revision.is_some() {
+            Some(read_bytes_bounded(
+                state,
+                &target,
+                config,
+                &req.path,
+                timeout,
+                max_fs_read_bytes(config),
+            )?)
+        } else {
+            read_bytes_bounded(
+                state,
+                &target,
+                config,
+                &req.path,
+                timeout,
+                max_fs_read_bytes(config),
+            )
+            .ok()
+        }
     } else {
         None
     };
@@ -278,20 +330,18 @@ pub fn write(state: &AppState, req: FileWriteRequest) -> Result<FileWriteRespons
         }
     }
 
-    if exists && !req.overwrite && req.expected_revision.is_none() {
-        return Err(Error::Tool(
-            "file already exists; supply expected_revision or overwrite=true".to_string(),
-        ));
-    }
-
     let new_sha256 = sha256_hex(&content);
     let new_text = std::str::from_utf8(&content).ok();
-    let diff = old_bytes
-        .as_deref()
-        .and_then(|bytes| std::str::from_utf8(bytes).ok())
-        .zip(new_text)
-        .map(|(old, new)| unified_diff(old, new))
-        .unwrap_or_default();
+    let diff = if can_read {
+        old_bytes
+            .as_deref()
+            .and_then(|bytes| std::str::from_utf8(bytes).ok())
+            .zip(new_text)
+            .map(|(old, new)| unified_diff(old, new))
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
     let encoding = if new_text.is_some() {
         "utf-8"
     } else {
@@ -318,16 +368,39 @@ pub fn delete(state: &AppState, req: FileDeleteRequest) -> Result<FileDeleteResp
     let config = state.get_target_config(&target)?;
     policy::check_file(&target, config, &req.path, FileAccess::Write, source)?;
 
+    let can_read = policy::check_file(&target, config, &req.path, FileAccess::Read, source).is_ok();
+    if !can_read && (req.dry_run || req.expected_revision.is_some()) {
+        policy::check_file(&target, config, &req.path, FileAccess::Read, source)?;
+    }
+
     let timeout = Duration::from_millis(
         req.timeout_ms
             .unwrap_or_else(|| policy::target_policy(config).default_timeout_ms),
     );
-    let bytes = read_bytes(state, &target, config, &req.path, timeout)?;
-    let old_sha256 = sha256_hex(&bytes);
-    require_revision(&old_sha256, req.expected_revision.as_deref(), "delete")?;
-    let (encoding, content) = match String::from_utf8(bytes.clone()) {
-        Ok(text) => ("utf-8".to_string(), text),
-        Err(_) => ("base64".to_string(), BASE64.encode(&bytes)),
+
+    let (old_sha256, bytes_len, encoding, content) = if can_read {
+        let bytes = read_bytes_bounded(
+            state,
+            &target,
+            config,
+            &req.path,
+            timeout,
+            max_fs_read_bytes(config),
+        )?;
+        let old_sha256 = sha256_hex(&bytes);
+        require_revision(&old_sha256, req.expected_revision.as_deref(), "delete")?;
+        let (encoding, content) = match String::from_utf8(bytes.clone()) {
+            Ok(text) => ("utf-8".to_string(), text),
+            Err(_) => ("base64".to_string(), BASE64.encode(&bytes)),
+        };
+        (
+            Some(old_sha256),
+            Some(bytes.len()),
+            Some(encoding),
+            Some(content),
+        )
+    } else {
+        (None, None, None, None)
     };
 
     if !req.dry_run {
@@ -350,7 +423,7 @@ pub fn delete(state: &AppState, req: FileDeleteRequest) -> Result<FileDeleteResp
         deleted: !req.dry_run,
         written: !req.dry_run,
         old_sha256,
-        bytes: bytes.len(),
+        bytes: bytes_len,
         encoding,
         content,
     })
@@ -366,6 +439,7 @@ pub fn patch(state: &AppState, req: FilePatchRequest) -> Result<FilePatchRespons
 
     let sections = patch_format::split(&req.patch)?;
     if sections.len() <= 1 {
+        policy::check_file(&target, config, &req.path, FileAccess::Read, source)?;
         policy::check_file(&target, config, &req.path, FileAccess::Write, source)?;
         let patch_text = sections
             .first()
@@ -421,6 +495,7 @@ pub fn patch(state: &AppState, req: FilePatchRequest) -> Result<FilePatchRespons
                 "multi-file patch contains duplicate target path {patch_path:?}"
             )));
         }
+        policy::check_file(&target, config, &patch_path, FileAccess::Read, source)?;
         policy::check_file(&target, config, &patch_path, FileAccess::Write, source)?;
         prepared_files.push(prepare_file_patch(
             state,
@@ -502,7 +577,14 @@ fn prepare_file_patch(
     expected_revision: Option<&str>,
     timeout: Duration,
 ) -> Result<PreparedFilePatch> {
-    let original_bytes = read_bytes(state, target, config, path, timeout)?;
+    let original_bytes = read_bytes_bounded(
+        state,
+        target,
+        config,
+        path,
+        timeout,
+        max_fs_read_bytes(config),
+    )?;
     let original = String::from_utf8(original_bytes).map_err(|_| {
         Error::Tool(format!(
             "write patch currently supports UTF-8 text files only: {path}"
@@ -696,8 +778,14 @@ fn parse_mode(value: &str) -> Result<u32> {
             "invalid file mode {value:?}; use an octal string such as 0644 or 0755"
         )));
     }
-    u32::from_str_radix(value, 8)
-        .map_err(|err| Error::Tool(format!("invalid file mode {value:?}: {err}")))
+    let parsed = u32::from_str_radix(value, 8)
+        .map_err(|err| Error::Tool(format!("invalid file mode {value:?}: {err}")))?;
+    if (parsed & !0o777) != 0 {
+        return Err(Error::Tool(format!(
+            "invalid file mode {value:?}; special permission bits (SUID/SGID/sticky) are not allowed"
+        )));
+    }
+    Ok(parsed)
 }
 
 #[cfg(test)]
@@ -714,10 +802,150 @@ mod tests {
     }
 
     #[test]
-    fn parses_octal_modes() {
+    fn parses_octal_modes_and_rejects_special_bits() {
         assert_eq!(parse_mode("0755").unwrap(), 0o755);
         assert_eq!(parse_mode("644").unwrap(), 0o644);
+        assert_eq!(parse_mode("0000").unwrap(), 0o000);
         assert!(parse_mode("0899").is_err());
+        assert!(parse_mode("4755").is_err());
+        assert!(parse_mode("2755").is_err());
+        assert!(parse_mode("1777").is_err());
+        assert!(parse_mode("6755").is_err());
+    }
+
+    #[test]
+    fn write_only_policy_blocks_read_oracles_and_allows_blind_write_delete() {
+        use crate::core::config::{Config, TargetConfig};
+        use crate::tooling::edit::TextEdit;
+        use tempfile::tempdir;
+
+        let temp = tempdir().unwrap();
+        let root = temp.path().join("files");
+        fs::create_dir_all(&root).unwrap();
+        let secret_file = root.join("secret.txt");
+        fs::write(&secret_file, b"TOP_SECRET_DATA\n").unwrap();
+
+        let mut config = Config::default();
+        let local = match config.targets.get_mut("local").unwrap() {
+            TargetConfig::Local(local) => local,
+            _ => unreachable!(),
+        };
+        local.enabled = true;
+        local.policy.allow_file_read = false;
+        local.policy.allow_file_write = true;
+        local.policy.allowed_roots = vec![root.to_string_lossy().to_string()];
+        config.server.runtime_dir = temp.path().join("runtime");
+        config.server.oauth_state_file = None;
+        config.activity.enabled = false;
+        let state = AppState::new(config).unwrap();
+
+        let path = secret_file.to_string_lossy().to_string();
+
+        // edit (even dry_run) must be refused when allow_file_read = false.
+        let edit_err = edit(
+            &state,
+            FileEditRequest {
+                target: Some("local".to_string()),
+                path: path.clone(),
+                expected_revision: None,
+                edits: vec![TextEdit {
+                    old: "TOP_SECRET_DATA".to_string(),
+                    new: "REDACTED".to_string(),
+                    replace_all: false,
+                }],
+                dry_run: true,
+                timeout_ms: None,
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(edit_err, Error::Policy(_)));
+
+        // patch (even dry_run) must be refused when allow_file_read = false.
+        let patch_err = patch(
+            &state,
+            FilePatchRequest {
+                target: Some("local".to_string()),
+                path: path.clone(),
+                patch: "--- a/secret.txt\n+++ b/secret.txt\n@@ -1 +1 @@\n-TOP_SECRET_DATA\n+X\n"
+                    .to_string(),
+                expected_revision: None,
+                dry_run: true,
+                timeout_ms: None,
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(patch_err, Error::Policy(_)));
+
+        // delete dry_run must be refused when allow_file_read = false (no content leak).
+        let delete_dry_err = delete(
+            &state,
+            FileDeleteRequest {
+                target: Some("local".to_string()),
+                path: path.clone(),
+                expected_revision: None,
+                dry_run: true,
+                timeout_ms: None,
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(delete_dry_err, Error::Policy(_)));
+        assert!(secret_file.exists());
+
+        // write with expected_revision must be refused when allow_file_read = false.
+        let write_rev_err = write(
+            &state,
+            FileWriteRequest {
+                target: Some("local".to_string()),
+                path: path.clone(),
+                content: "new\n".to_string(),
+                encoding: FileContentEncoding::Utf8,
+                expected_revision: Some("000000000000".to_string()),
+                overwrite: true,
+                mode: None,
+                timeout_ms: None,
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(write_rev_err, Error::Policy(_)));
+
+        // blind write with overwrite=true succeeds without reading or leaking old content/diff.
+        let written = write(
+            &state,
+            FileWriteRequest {
+                target: Some("local".to_string()),
+                path: path.clone(),
+                content: "replaced\n".to_string(),
+                encoding: FileContentEncoding::Utf8,
+                expected_revision: None,
+                overwrite: true,
+                mode: None,
+                timeout_ms: None,
+            },
+        )
+        .unwrap();
+        assert!(written.written);
+        assert!(written.old_sha256.is_none());
+        assert!(written.diff.is_empty());
+        assert_eq!(fs::read(&secret_file).unwrap(), b"replaced\n");
+
+        // blind delete succeeds without returning content/old_sha256/bytes/encoding.
+        let deleted = delete(
+            &state,
+            FileDeleteRequest {
+                target: Some("local".to_string()),
+                path,
+                expected_revision: None,
+                dry_run: false,
+                timeout_ms: None,
+            },
+        )
+        .unwrap();
+        assert!(deleted.deleted);
+        assert!(deleted.content.is_none());
+        assert!(deleted.old_sha256.is_none());
+        assert!(deleted.bytes.is_none());
+        assert!(deleted.encoding.is_none());
+        assert!(!secret_file.exists());
     }
 
     #[test]
