@@ -62,14 +62,23 @@ impl ConcurrencyLimiter {
     }
 
     fn try_acquire(&self) -> Option<ConcurrencyPermit> {
-        self.active
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
-                (current < self.max).then_some(current + 1)
-            })
-            .ok()
-            .map(|_| ConcurrencyPermit {
-                active: Arc::clone(&self.active),
-            })
+        let mut current = self.active.load(Ordering::Acquire);
+        while current < self.max {
+            match self.active.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return Some(ConcurrencyPermit {
+                        active: Arc::clone(&self.active),
+                    });
+                }
+                Err(actual) => current = actual,
+            }
+        }
+        None
     }
 
     #[cfg(test)]
