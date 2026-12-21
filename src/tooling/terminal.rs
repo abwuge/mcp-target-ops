@@ -25,6 +25,34 @@ use std::{
 static TERMINAL_COUNTER: AtomicU64 = AtomicU64::new(1);
 const CHILD_REAP_TIMEOUT: Duration = Duration::from_millis(500);
 const CHILD_REAP_POLL_INTERVAL: Duration = Duration::from_millis(10);
+const MIN_TERMINAL_ROWS: u16 = 1;
+const MAX_TERMINAL_ROWS: u16 = 500;
+const MIN_TERMINAL_COLS: u16 = 1;
+const MAX_TERMINAL_COLS: u16 = 500;
+const MAX_TERMINAL_INPUT_BYTES: usize = 64 * 1024;
+
+fn validate_terminal_dimensions(rows: u16, cols: u16) -> Result<()> {
+    if !(MIN_TERMINAL_ROWS..=MAX_TERMINAL_ROWS).contains(&rows) {
+        return Err(Error::Tool(format!(
+            "terminal rows must be between {MIN_TERMINAL_ROWS} and {MAX_TERMINAL_ROWS}"
+        )));
+    }
+    if !(MIN_TERMINAL_COLS..=MAX_TERMINAL_COLS).contains(&cols) {
+        return Err(Error::Tool(format!(
+            "terminal cols must be between {MIN_TERMINAL_COLS} and {MAX_TERMINAL_COLS}"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_shell_arg(shell: &str) -> Result<()> {
+    if shell.trim().is_empty() || shell.contains('\0') {
+        return Err(Error::Tool(
+            "terminal shell must not be empty or contain NUL".to_string(),
+        ));
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct TerminalOpenRequest {
@@ -207,6 +235,14 @@ impl TerminalRegistry {
         let config = state.get_target_config(&target)?;
         policy::check_terminal(&target, config)?;
 
+        if let Some(cwd) = req.cwd.as_deref() {
+            policy::check_path(&target, config, cwd)?;
+        }
+
+        let rows = req.rows.unwrap_or(self.default_rows);
+        let cols = req.cols.unwrap_or(self.default_cols);
+        validate_terminal_dimensions(rows, cols)?;
+
         let (evicted, has_capacity) = {
             let mut sessions = self.sessions.lock().unwrap();
             let evicted = Self::evict_exited_locked(&mut sessions, self.max_sessions);
@@ -224,6 +260,9 @@ impl TerminalRegistry {
 
         let (program, args, cwd) = match (target.clone(), config) {
             (TargetId::Local, TargetConfig::Local(local)) => {
+                if let Some(explicit_shell) = req.shell.as_deref().or(local.shell.as_deref()) {
+                    validate_shell_arg(explicit_shell)?;
+                }
                 let shell = req
                     .shell
                     .clone()
@@ -252,8 +291,6 @@ impl TerminalRegistry {
             }
         };
 
-        let rows = req.rows.unwrap_or(self.default_rows);
-        let cols = req.cols.unwrap_or(self.default_cols);
         let pty_system = native_pty_system();
         let pair = pty_system
             .openpty(PtySize {
@@ -370,6 +407,7 @@ impl TerminalRegistry {
         let session = self.get_for_caller(&req.terminal_id, caller_key)?;
         match (req.rows, req.cols) {
             (Some(rows), Some(cols)) => {
+                validate_terminal_dimensions(rows, cols)?;
                 session
                     .master
                     .lock()
@@ -395,6 +433,11 @@ impl TerminalRegistry {
         }
         let written = match req.input {
             Some(input) => {
+                if input.len() > MAX_TERMINAL_INPUT_BYTES {
+                    return Err(Error::Tool(format!(
+                        "terminal input exceeds maximum size of {MAX_TERMINAL_INPUT_BYTES} bytes"
+                    )));
+                }
                 let mut writer = session.writer.lock().unwrap();
                 let writer = writer.as_mut().ok_or_else(|| {
                     Error::Terminal(format!("terminal {} not found", req.terminal_id))
@@ -819,5 +862,71 @@ mod tests {
             )
             .unwrap();
         assert_pid_reaped(third_pid);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_invalid_cwd_dimensions_and_oversized_input() {
+        let state = terminal_test_state(4);
+
+        // NUL in cwd rejected
+        let mut nul_req = open_local_req();
+        nul_req.cwd = Some("/tmp/\0bad".to_string());
+        assert!(state.terminals.open(&state, nul_req).is_err());
+
+        // cwd outside allowed_roots rejected
+        let mut escape_req = open_local_req();
+        escape_req.cwd = Some("/etc".to_string());
+        assert!(state.terminals.open(&state, escape_req).is_err());
+
+        // Zero or oversized rows/cols rejected on open
+        for (rows, cols) in [
+            (0, 80),
+            (24, 0),
+            (MAX_TERMINAL_ROWS + 1, 80),
+            (24, MAX_TERMINAL_COLS + 1),
+        ] {
+            let mut bad_dim = open_local_req();
+            bad_dim.rows = Some(rows);
+            bad_dim.cols = Some(cols);
+            assert!(state.terminals.open(&state, bad_dim).is_err());
+        }
+
+        // Open a valid terminal and test resize bounds & input byte limit
+        let opened = state.terminals.open(&state, open_local_req()).unwrap();
+        assert!(state
+            .terminals
+            .send(TerminalSendRequest {
+                terminal_id: opened.terminal_id.clone(),
+                input: None,
+                rows: Some(0),
+                cols: Some(80),
+            })
+            .is_err());
+        assert!(state
+            .terminals
+            .send(TerminalSendRequest {
+                terminal_id: opened.terminal_id.clone(),
+                input: None,
+                rows: Some(24),
+                cols: Some(MAX_TERMINAL_COLS + 1),
+            })
+            .is_err());
+        assert!(state
+            .terminals
+            .send(TerminalSendRequest {
+                terminal_id: opened.terminal_id.clone(),
+                input: Some("a".repeat(MAX_TERMINAL_INPUT_BYTES + 1)),
+                rows: None,
+                cols: None,
+            })
+            .is_err());
+
+        state
+            .terminals
+            .close(TerminalCloseRequest {
+                terminal_id: opened.terminal_id,
+            })
+            .unwrap();
     }
 }

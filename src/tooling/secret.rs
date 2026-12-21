@@ -10,7 +10,38 @@ use crate::{
     transport::ssh,
 };
 use serde_json::Value as JsonValue;
-use std::{collections::BTreeMap, fs, time::Duration};
+use std::{collections::BTreeMap, fs, io::Read, time::Duration};
+
+pub(crate) const MAX_SECRET_FILE_BYTES: usize = 256 * 1024;
+
+const BLOCKED_ENV_NAMES: &[&str] = &[
+    "BASH_ENV",
+    "BASHOPTS",
+    "CDPATH",
+    "ENV",
+    "FPATH",
+    "GCONV_PATH",
+    "GLIBC_TUNABLES",
+    "HOSTALIASES",
+    "IFS",
+    "LOCALDOMAIN",
+    "NODE_OPTIONS",
+    "PATH",
+    "PERL5LIB",
+    "PERL5OPT",
+    "PROMPT_COMMAND",
+    "PS4",
+    "PYTHONHOME",
+    "PYTHONPATH",
+    "PYTHONSTARTUP",
+    "RES_OPTIONS",
+    "RUBYLIB",
+    "RUBYOPT",
+    "SHELL",
+    "SHELLOPTS",
+    "TMPDIR",
+    "ZDOTDIR",
+];
 
 pub fn resolve_env(
     state: &AppState,
@@ -28,6 +59,11 @@ pub fn resolve_env(
         let mut value = resolve_value(secret_ref, &bytes)?;
         if secret_ref.trim {
             value = value.trim().to_string();
+        }
+        if value.contains('\0') {
+            return Err(Error::Tool(format!(
+                "secret environment variable {name:?} must not contain NUL bytes"
+            )));
         }
         resolved.insert(name.clone(), value);
     }
@@ -59,17 +95,61 @@ fn read_bytes(
     timeout: Duration,
 ) -> Result<Vec<u8>> {
     match (target, config) {
-        (TargetId::Local, TargetConfig::Local(_)) => Ok(fs::read(path)?),
-        (TargetId::Ssh(name), TargetConfig::Ssh(ssh_config)) => {
-            ssh::read_file(&state.ssh_sessions, name, ssh_config, path, timeout)
+        (TargetId::Local, TargetConfig::Local(_)) => {
+            read_local_regular_file_limited(path, MAX_SECRET_FILE_BYTES)
         }
+        (TargetId::Ssh(name), TargetConfig::Ssh(ssh_config)) => ssh::read_regular_file_limited(
+            &state.ssh_sessions,
+            name,
+            ssh_config,
+            path,
+            MAX_SECRET_FILE_BYTES,
+            timeout,
+        ),
         _ => Err(Error::Target(format!(
             "target {target} has mismatched config"
         ))),
     }
 }
 
+fn read_local_regular_file_limited(path: &str, max_bytes: usize) -> Result<Vec<u8>> {
+    let meta = fs::metadata(path)?;
+    if !meta.is_file() {
+        return Err(Error::Tool(format!(
+            "secret path {path} is not a regular file"
+        )));
+    }
+    if meta.len() > max_bytes as u64 {
+        return Err(Error::Tool(format!(
+            "secret file {path} exceeds maximum size of {max_bytes} bytes"
+        )));
+    }
+
+    let file = fs::File::open(path)?;
+    let opened_meta = file.metadata()?;
+    if !opened_meta.is_file() {
+        return Err(Error::Tool(format!(
+            "secret path {path} is not a regular file"
+        )));
+    }
+
+    let mut bytes = Vec::new();
+    file.take(max_bytes as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > max_bytes {
+        return Err(Error::Tool(format!(
+            "secret file {path} exceeds maximum size of {max_bytes} bytes"
+        )));
+    }
+    Ok(bytes)
+}
+
 fn resolve_value(secret_ref: &SecretRef, bytes: &[u8]) -> Result<String> {
+    if bytes.len() > MAX_SECRET_FILE_BYTES {
+        return Err(Error::Tool(format!(
+            "secret file {} exceeds maximum size of {MAX_SECRET_FILE_BYTES} bytes",
+            secret_ref.path
+        )));
+    }
     let text = String::from_utf8(bytes.to_vec())
         .map_err(|_| Error::Tool(format!("secret file {} is not UTF-8", secret_ref.path)))?;
 
@@ -84,13 +164,26 @@ fn resolve_value(secret_ref: &SecretRef, bytes: &[u8]) -> Result<String> {
         }
         SecretFormat::Toml => {
             let key = required_key(secret_ref)?;
-            let value: toml::Value = toml::from_str(&text)?;
+            let value: toml::Value = toml::from_str(&text).map_err(|_| {
+                Error::Tool(format!(
+                    "failed to parse TOML secret file {}",
+                    secret_ref.path
+                ))
+            })?;
             let value = lookup_toml(&value, key)?;
             scalar_to_string_toml(value, key)
         }
         SecretFormat::Json => {
             let key = required_key(secret_ref)?;
-            let value: JsonValue = serde_json::from_str(&text)?;
+            let value: JsonValue = serde_json::from_str(&text).map_err(|err| {
+                Error::Tool(format!(
+                    "failed to parse JSON secret file {} ({:?} at line {}, column {})",
+                    secret_ref.path,
+                    err.classify(),
+                    err.line(),
+                    err.column()
+                ))
+            })?;
             let value = lookup_json(&value, key)?;
             scalar_to_string_json(value, key)
         }
@@ -148,7 +241,7 @@ fn scalar_to_string_json(value: &JsonValue, key: &str) -> Result<String> {
     }
 }
 
-fn validate_env_name(name: &str) -> Result<()> {
+pub(crate) fn validate_env_name(name: &str) -> Result<()> {
     let mut chars = name.chars();
     match chars.next() {
         Some('_') => {}
@@ -164,12 +257,22 @@ fn validate_env_name(name: &str) -> Result<()> {
             "secret environment name {name:?} is invalid"
         )));
     }
+    let upper = name.to_ascii_uppercase();
+    if upper.starts_with("LD_")
+        || upper.starts_with("DYLD_")
+        || BLOCKED_ENV_NAMES.contains(&upper.as_str())
+    {
+        return Err(Error::Tool(format!(
+            "secret environment name {name:?} is disallowed for security reasons"
+        )));
+    }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tempfile::tempdir;
 
     #[test]
     fn reads_nested_toml_scalar() {
@@ -187,10 +290,79 @@ Authorization = "Bearer hidden"
     }
 
     #[test]
-    fn validates_environment_names() {
+    fn validates_environment_names_and_blocks_dangerous_vars() {
         assert!(validate_env_name("MEMORY_AUTH").is_ok());
         assert!(validate_env_name("_TOKEN2").is_ok());
         assert!(validate_env_name("2TOKEN").is_err());
         assert!(validate_env_name("BAD-NAME").is_err());
+
+        for blocked in [
+            "LD_PRELOAD",
+            "LD_LIBRARY_PATH",
+            "DYLD_INSERT_LIBRARIES",
+            "DYLD_LIBRARY_PATH",
+            "BASH_ENV",
+            "ENV",
+            "ZDOTDIR",
+            "IFS",
+            "PATH",
+            "ld_preload",
+            "NODE_OPTIONS",
+        ] {
+            assert!(
+                validate_env_name(blocked).is_err(),
+                "expected {blocked} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn local_secret_read_enforces_regular_file_and_size_limit() {
+        let dir = tempdir().unwrap();
+
+        // Directory is rejected as non-regular file
+        assert!(read_local_regular_file_limited(&dir.path().display().to_string(), 1024).is_err());
+
+        // Oversized file is rejected
+        let big = dir.path().join("big.secret");
+        fs::write(&big, vec![b'x'; MAX_SECRET_FILE_BYTES + 1]).unwrap();
+        let err =
+            read_local_regular_file_limited(&big.display().to_string(), MAX_SECRET_FILE_BYTES)
+                .unwrap_err();
+        assert!(err.to_string().contains("exceeds maximum size"));
+
+        // Exact limit succeeds
+        let ok_file = dir.path().join("ok.secret");
+        fs::write(&ok_file, b"top-secret").unwrap();
+        assert_eq!(
+            read_local_regular_file_limited(&ok_file.display().to_string(), MAX_SECRET_FILE_BYTES)
+                .unwrap(),
+            b"top-secret"
+        );
+    }
+
+    #[test]
+    fn structured_parse_errors_do_not_echo_secret_lines() {
+        let toml_ref = SecretRef {
+            path: "/etc/secrets/app.toml".to_string(),
+            format: SecretFormat::Toml,
+            key: Some("api.token".to_string()),
+            trim: true,
+        };
+        let bad_toml = b"api_key = \"SUPER_SECRET_VALUE_12345\"\nbroken = [unterminated";
+        let toml_err = resolve_value(&toml_ref, bad_toml).unwrap_err().to_string();
+        assert!(!toml_err.contains("SUPER_SECRET_VALUE_12345"));
+        assert!(!toml_err.contains("unterminated"));
+
+        let json_ref = SecretRef {
+            path: "/etc/secrets/app.json".to_string(),
+            format: SecretFormat::Json,
+            key: Some("api.token".to_string()),
+            trim: true,
+        };
+        let bad_json = b"{\"secret\":\"SUPER_SECRET_JSON_99999\", broken}";
+        let json_err = resolve_value(&json_ref, bad_json).unwrap_err().to_string();
+        assert!(!json_err.contains("SUPER_SECRET_JSON_99999"));
+        assert!(!json_err.contains("broken"));
     }
 }

@@ -109,6 +109,7 @@ pub fn execute(
     }
     let request = ExecBatchRequest {
         target: req.target,
+        cwd: req.cwd,
         commands,
         mode: req.mode,
         stop_on_error: req.stop_on_error,

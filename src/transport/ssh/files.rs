@@ -34,31 +34,6 @@ head -c "$read_limit" < "$p"
 const IS_REGULAR_FILE_SCRIPT: &str =
     r#"if [ -f "$1" ] && [ ! -L "$1" ]; then exit 0; else exit 1; fi"#;
 
-pub fn read_file(
-    sessions: &SshSessionRegistry,
-    target_name: &str,
-    ssh: &SshTargetConfig,
-    path: &str,
-    timeout: Duration,
-) -> Result<Vec<u8>> {
-    let output = run_script(
-        sessions,
-        target_name,
-        ssh,
-        r#"cat < "$1""#,
-        &[path],
-        timeout,
-    )?;
-    if output.exit_code == Some(0) {
-        Ok(output.stdout)
-    } else {
-        Err(Error::Tool(format!(
-            "remote read failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        )))
-    }
-}
-
 pub fn read_file_bounded(
     sessions: &SshSessionRegistry,
     target_name: &str,
@@ -100,6 +75,57 @@ pub fn read_file_bounded(
     }
 }
 
+const READ_REGULAR_FILE_LIMITED_SCRIPT: &str = r#"
+p=$1
+limit=$2
+if [ ! -f "$p" ]; then
+    printf "%s\n" "secret path is not a regular file: $p" >&2
+    exit 3
+fi
+size=$(stat -L -c "%s" -- "$p" 2>/dev/null || stat -L -f "%z" -- "$p" 2>/dev/null || printf "")
+if [ -n "$size" ] && [ "$size" -gt "$limit" ] 2>/dev/null; then
+    printf "%s\n" "secret file exceeds maximum size ($limit bytes): $p" >&2
+    exit 4
+fi
+cap=$((limit + 1))
+if head -c "$cap" < "$p" 2>/dev/null; then
+    exit 0
+fi
+blocks=$((limit / 4096 + 2))
+dd if="$p" bs=4096 count="$blocks" 2>/dev/null
+"#;
+
+pub fn read_regular_file_limited(
+    sessions: &SshSessionRegistry,
+    target_name: &str,
+    ssh: &SshTargetConfig,
+    path: &str,
+    max_bytes: usize,
+    timeout: Duration,
+) -> Result<Vec<u8>> {
+    let limit_arg = max_bytes.to_string();
+    let output = run_script(
+        sessions,
+        target_name,
+        ssh,
+        READ_REGULAR_FILE_LIMITED_SCRIPT,
+        &[path, limit_arg.as_str()],
+        timeout,
+    )?;
+    if output.exit_code != Some(0) {
+        return Err(Error::Tool(format!(
+            "remote secret read failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    if output.stdout.len() > max_bytes {
+        return Err(Error::Tool(format!(
+            "secret file {path} exceeds maximum size of {max_bytes} bytes"
+        )));
+    }
+    Ok(output.stdout)
+}
+
 const FILE_MODE_SCRIPT: &str =
     r#"stat -c "%a" -- "$1" 2>/dev/null || stat -f "%Lp" -- "$1" 2>/dev/null"#;
 
@@ -118,7 +144,7 @@ fi
 if [ "$src" = "$dst" ] || { [ ! -L "$src" ] && [ ! -L "$dst" ] && [ "$src" -ef "$dst" ] 2>/dev/null; }; then
     exit 0
 fi
-if [ -d "$dst" ] && [ ! -L "$dst" ]; then
+if [ -d "$dst" ]; then
     printf "%s\n" "refusing to overwrite an existing directory: $dst" >&2
     exit 2
 fi
@@ -129,7 +155,7 @@ fn build_write_file_script(bytes: &[u8]) -> String {
     let mut script = r#"
 p=$1
 requested_mode=$2
-if [ -d "$p" ] && [ ! -L "$p" ]; then
+if [ -d "$p" ]; then
     printf "%s\n" "refusing to overwrite an existing directory: $p" >&2
     exit 2
 fi
@@ -155,6 +181,7 @@ elif [ -e "$p" ]; then
 else
     final_mode=644
 fi
+final_mode=$(printf '%o' $(( 0${final_mode} & 0777 )) 2>/dev/null || printf '644')
 mkdir -p -- "$parent" || exit 1
 tmp=$(mktemp -- "$parent/.$base.XXXXXX") || exit 1
 cleanup() {
@@ -186,7 +213,9 @@ pub fn write_file(
     mode: Option<u32>,
     timeout: Duration,
 ) -> Result<()> {
-    let mode_arg = mode.map(|value| format!("{value:o}")).unwrap_or_default();
+    let mode_arg = mode
+        .map(|value| format!("{:o}", value & 0o777))
+        .unwrap_or_default();
     let script = build_write_file_script(bytes);
     let output = run_script(
         sessions,
@@ -346,9 +375,11 @@ rm -- "$1""#,
 
 fn append_printf_chunks(script: &mut String, bytes: &[u8]) {
     for chunk in bytes.chunks(4096) {
-        let mut escaped = String::with_capacity(chunk.len() * 4);
+        let mut escaped = String::with_capacity(chunk.len() * 5);
         for byte in chunk {
-            escaped.push('\\');
+            // Strict POSIX `printf '%b'` requires `\0ddd` (with leading 0) for octal escapes;
+            // dash rejects/misinterprets 3-digit `\ddd` escapes.
+            escaped.push_str("\\0");
             escaped.push(char::from(b'0' + (byte >> 6)));
             escaped.push(char::from(b'0' + ((byte >> 3) & 0o7)));
             escaped.push(char::from(b'0' + (byte & 0o7)));
@@ -363,13 +394,16 @@ fn append_printf_chunks(script: &mut String, bytes: &[u8]) {
 mod tests {
     use super::{
         build_write_file_script, FILE_MODE_SCRIPT, IS_REGULAR_FILE_SCRIPT, MOVE_PATH_SCRIPT,
-        READ_FILE_BOUNDED_SCRIPT,
+        READ_FILE_BOUNDED_SCRIPT, READ_REGULAR_FILE_LIMITED_SCRIPT,
     };
 
     #[test]
-    fn write_file_script_hardens_directory_guard_delimiters_and_dangling_mode() {
-        let script = build_write_file_script(b"hello");
-        assert!(script.contains(r#"if [ -d "$p" ] && [ ! -L "$p" ]; then"#));
+    fn write_file_script_hardens_directory_guard_posix_printf_and_mode_mask() {
+        let script = build_write_file_script(b"hi");
+        assert!(script.contains(r#"if [ -d "$p" ]; then"#));
+        assert!(!script.contains(r#"if [ -d "$p" ] && [ ! -L "$p" ]; then"#));
+        assert!(script.contains("printf '%b' '\\0150\\0151'"));
+        assert!(script.contains("0${final_mode} & 0777"));
         assert!(script.contains(r#"mkdir -p -- "$parent""#));
         assert!(script.contains(r#"mktemp -- "$parent/.$base.XXXXXX""#));
         assert!(script.contains(r#"rm -f -- "$tmp""#));
@@ -388,7 +422,8 @@ mod tests {
         assert!(MOVE_PATH_SCRIPT.contains(r#"if [ ! -e "$src" ] && [ ! -L "$src" ]; then"#));
         assert!(MOVE_PATH_SCRIPT.contains(r#"[ "$src" = "$dst" ]"#));
         assert!(MOVE_PATH_SCRIPT.contains(r#"[ "$src" -ef "$dst" ]"#));
-        assert!(MOVE_PATH_SCRIPT.contains(r#"if [ -d "$dst" ] && [ ! -L "$dst" ]; then"#));
+        assert!(MOVE_PATH_SCRIPT.contains(r#"if [ -d "$dst" ]; then"#));
+        assert!(!MOVE_PATH_SCRIPT.contains(r#"if [ -d "$dst" ] && [ ! -L "$dst" ]; then"#));
         assert!(MOVE_PATH_SCRIPT.contains(r#"mv -f -- "$src" "$dst""#));
         assert!(
             !MOVE_PATH_SCRIPT.contains(r#"rm -f "$dst""#),
@@ -432,6 +467,41 @@ mod tests {
             "write_file must not move temp file inside directory"
         );
 
+        // 1b. write_file and move_path refuse symlinks pointing to directories (blocks root escape).
+        let dir_link = dir.path().join("dir_link");
+        symlink(&existing_dir, &dir_link).unwrap();
+        let output = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(&write_script)
+            .arg("sh")
+            .arg(&dir_link)
+            .arg("")
+            .output()
+            .unwrap();
+        assert!(
+            !output.status.success(),
+            "write_file must refuse symlink pointing to a directory"
+        );
+        assert_eq!(fs::read_dir(&existing_dir).unwrap().count(), 0);
+
+        let move_src = dir.path().join("move_src.txt");
+        fs::write(&move_src, b"moved").unwrap();
+        let output = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(MOVE_PATH_SCRIPT)
+            .arg("sh")
+            .arg(&move_src)
+            .arg(&dir_link)
+            .arg("1")
+            .output()
+            .unwrap();
+        assert!(
+            !output.status.success(),
+            "move_path must refuse symlink pointing to a directory"
+        );
+        assert!(move_src.exists());
+        assert_eq!(fs::read_dir(&existing_dir).unwrap().count(), 0);
+
         // 2. write_file replacing a dangling symlink falls back to 0644 instead of mktemp 0600.
         let dangling = dir.path().join("dangling.txt");
         symlink(dir.path().join("nonexistent-target"), &dangling).unwrap();
@@ -458,6 +528,80 @@ mod tests {
             mode, 0o644,
             "dangling symlink replacement must default to 0644"
         );
+
+        // 2b. write_file strips special permission bits (setuid/setgid/sticky) down to 0o777.
+        let special_file = dir.path().join("special.txt");
+        fs::write(&special_file, b"old").unwrap();
+        fs::set_permissions(&special_file, fs::Permissions::from_mode(0o1755)).unwrap();
+        let output = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(&write_script)
+            .arg("sh")
+            .arg(&special_file)
+            .arg("")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "write_file must succeed on file with sticky bit: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let full_mode = fs::metadata(&special_file).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(
+            full_mode, 0o755,
+            "special permission bits must be stripped to 0o777 mask"
+        );
+
+        // 2c. POSIX printf %b with \0ddd round-trips all 256 byte values cleanly.
+        let all_bytes: Vec<u8> = (0u8..=255u8).collect();
+        let bin_file = dir.path().join("all-bytes.bin");
+        let bin_script = build_write_file_script(&all_bytes);
+        let output = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(&bin_script)
+            .arg("sh")
+            .arg(&bin_file)
+            .arg("600")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "binary write_file failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(fs::read(&bin_file).unwrap(), all_bytes);
+
+        // 2d. read_regular_file_limited script enforces regular-file and byte-limit checks.
+        let output = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(READ_REGULAR_FILE_LIMITED_SCRIPT)
+            .arg("sh")
+            .arg(&existing_dir)
+            .arg("64")
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+
+        let output = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(READ_REGULAR_FILE_LIMITED_SCRIPT)
+            .arg("sh")
+            .arg(&bin_file)
+            .arg("100")
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+
+        let output = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(READ_REGULAR_FILE_LIMITED_SCRIPT)
+            .arg("sh")
+            .arg(&bin_file)
+            .arg("256")
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout, all_bytes);
 
         // 3. write_file and move_path handle dash-prefixed relative paths safely.
         let output = Command::new("/bin/sh")

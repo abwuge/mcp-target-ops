@@ -271,6 +271,30 @@ fn validate_targets(config: &Config) -> Result<()> {
                         "targets.{name}.host must not be empty or padded with whitespace"
                     )));
                 }
+                if ssh.host.starts_with('-')
+                    || ssh
+                        .host
+                        .chars()
+                        .any(|ch| ch.is_whitespace() || ch.is_control())
+                {
+                    return Err(Error::Config(format!(
+                        "targets.{name}.host must not start with '-' or contain whitespace or control characters"
+                    )));
+                }
+                if let Some(user) = &ssh.user {
+                    if user.trim().is_empty() || user.trim() != user {
+                        return Err(Error::Config(format!(
+                            "targets.{name}.user must not be empty or padded with whitespace"
+                        )));
+                    }
+                    if user.starts_with('-')
+                        || user.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+                    {
+                        return Err(Error::Config(format!(
+                            "targets.{name}.user must not start with '-' or contain whitespace or control characters"
+                        )));
+                    }
+                }
                 validate_nonzero(&format!("targets.{name}.port"), ssh.port)?;
                 if ssh
                     .identity_file
@@ -419,9 +443,11 @@ fn ensure_configured_target(config: &Config, target: &TargetId, label: &str) -> 
 }
 
 fn validate_target_shell(label: &str, shell: Option<&str>) -> Result<()> {
-    if shell.is_some_and(|value| value.trim().is_empty() || value.trim() != value) {
+    if shell.is_some_and(|value| {
+        value.trim().is_empty() || value.trim() != value || value.contains('\0')
+    }) {
         return Err(Error::Config(format!(
-            "{label} must not be empty or padded with whitespace"
+            "{label} must not be empty, padded with whitespace, or contain NUL"
         )));
     }
     Ok(())
@@ -446,4 +472,38 @@ where
         return Err(Error::Config(format!("{label} must be greater than 0")));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::config::SshTargetConfig;
+
+    fn ssh_config_with(host: &str, user: Option<&str>) -> Config {
+        let mut config = Config::default();
+        config.targets.insert(
+            "prod".to_string(),
+            TargetConfig::Ssh(SshTargetConfig {
+                enabled: true,
+                host: host.to_string(),
+                user: user.map(str::to_string),
+                port: 22,
+                identity_file: None,
+                extra_args: Vec::new(),
+                control_master: false,
+                control_persist_secs: 60,
+                shell: None,
+                policy: PolicyConfig::default(),
+            }),
+        );
+        config
+    }
+
+    #[test]
+    fn rejects_dash_prefixed_ssh_host_and_user() {
+        assert!(validate(&ssh_config_with("-oProxyCommand=sh", Some("alice"))).is_err());
+        assert!(validate(&ssh_config_with("example.com", Some("-oProxyCommand=sh"))).is_err());
+        assert!(validate(&ssh_config_with("example.com", Some("alice"))).is_ok());
+        assert!(validate(&ssh_config_with("example.com", None)).is_ok());
+    }
 }

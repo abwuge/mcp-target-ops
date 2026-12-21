@@ -16,15 +16,51 @@ use std::{
     process::Command,
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc, Mutex,
+        Arc, Mutex, MutexGuard,
     },
     time::Duration,
 };
 
 static JOB_COUNTER: AtomicU64 = AtomicU64::new(1);
+const MIN_EXEC_TIMEOUT_MS: u64 = 1;
+const MAX_EXEC_TIMEOUT_MS: u64 = 3_600_000;
+
+fn lock_recover<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|err| err.into_inner())
+}
+
+fn clamp_timeout_ms(timeout_ms: u64) -> u64 {
+    timeout_ms.clamp(MIN_EXEC_TIMEOUT_MS, MAX_EXEC_TIMEOUT_MS)
+}
+
+fn resolve_session_timeout(
+    requested_ms: Option<u64>,
+    default_timeout_ms: u64,
+    timeout_policy: SessionTimeoutPolicy,
+) -> Option<Duration> {
+    if let Some(ms) = requested_ms {
+        return Some(Duration::from_millis(clamp_timeout_ms(ms)));
+    }
+    let default_timeout = Duration::from_millis(clamp_timeout_ms(default_timeout_ms));
+    let capped_timeout = Duration::from_millis(MAX_EXEC_TIMEOUT_MS);
+    match timeout_policy {
+        SessionTimeoutPolicy::ForegroundDefault => Some(default_timeout),
+        #[cfg(test)]
+        SessionTimeoutPolicy::ExplicitOnly => None,
+        SessionTimeoutPolicy::DefaultBefore(limit) => {
+            if default_timeout <= limit {
+                Some(default_timeout)
+            } else {
+                Some(capped_timeout)
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 enum SessionTimeoutPolicy {
     ForegroundDefault,
+    #[cfg(test)]
     ExplicitOnly,
     DefaultBefore(Duration),
 }
@@ -179,16 +215,83 @@ struct JobEntry {
     delivered: bool,
 }
 
+struct JobRegistryState {
+    sessions: HashMap<String, JobEntry>,
+    active_batch_sessions: usize,
+}
+
+pub(crate) struct BatchSessionLease {
+    session: Arc<CommandSession>,
+    registry_state: Arc<Mutex<JobRegistryState>>,
+}
+
+impl BatchSessionLease {
+    pub(crate) fn session(&self) -> &Arc<CommandSession> {
+        &self.session
+    }
+}
+
+impl Drop for BatchSessionLease {
+    fn drop(&mut self) {
+        let mut state = lock_recover(&self.registry_state);
+        state.active_batch_sessions = state.active_batch_sessions.saturating_sub(1);
+    }
+}
+
+struct BatchSlotReservation {
+    registry_state: Arc<Mutex<JobRegistryState>>,
+    armed: bool,
+}
+
+impl BatchSlotReservation {
+    fn disarm(mut self) -> Arc<Mutex<JobRegistryState>> {
+        self.armed = false;
+        Arc::clone(&self.registry_state)
+    }
+}
+
+impl Drop for BatchSlotReservation {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut state = lock_recover(&self.registry_state);
+            state.active_batch_sessions = state.active_batch_sessions.saturating_sub(1);
+        }
+    }
+}
+
 pub struct JobRegistry {
-    sessions: Mutex<HashMap<String, JobEntry>>,
+    state: Arc<Mutex<JobRegistryState>>,
     runtime: RuntimeConfig,
+}
+
+impl Drop for JobRegistry {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
 }
 
 impl JobRegistry {
     pub fn new(runtime: RuntimeConfig) -> Self {
         Self {
-            sessions: Mutex::new(HashMap::new()),
+            state: Arc::new(Mutex::new(JobRegistryState {
+                sessions: HashMap::new(),
+                active_batch_sessions: 0,
+            })),
             runtime,
+        }
+    }
+
+    pub fn shutdown(&self) {
+        let sessions: Vec<Arc<CommandSession>> = {
+            let state = lock_recover(&self.state);
+            state
+                .sessions
+                .values()
+                .map(|entry| Arc::clone(&entry.session))
+                .collect()
+        };
+        for session in sessions {
+            session.cancel();
         }
     }
 
@@ -219,9 +322,7 @@ impl JobRegistry {
         completion_key: Option<&str>,
         threshold: Duration,
     ) -> Result<AdaptiveExecOutput> {
-        if threshold.is_zero() {
-            self.ensure_capacity()?;
-        }
+        self.ensure_capacity()?;
         let (resolved_target, session) =
             self.create_session(state, &req, SessionTimeoutPolicy::DefaultBefore(threshold))?;
         if session.wait_for_eof(Some(threshold)) {
@@ -293,9 +394,31 @@ impl JobRegistry {
         &self,
         state: &AppState,
         req: &ExecStartRequest,
-    ) -> Result<Arc<CommandSession>> {
-        let (_, session) = self.create_session(state, req, SessionTimeoutPolicy::ExplicitOnly)?;
-        Ok(session)
+    ) -> Result<BatchSessionLease> {
+        let reservation = self.reserve_batch_slot()?;
+        let (_, session) =
+            self.create_session(state, req, SessionTimeoutPolicy::ForegroundDefault)?;
+        let registry_state = reservation.disarm();
+        Ok(BatchSessionLease {
+            session,
+            registry_state,
+        })
+    }
+
+    fn reserve_batch_slot(&self) -> Result<BatchSlotReservation> {
+        let limit = self.runtime.max_retained_jobs.max(1);
+        let mut state = lock_recover(&self.state);
+        Self::evict_finished_locked(&mut state, limit);
+        if state.sessions.len() + state.active_batch_sessions >= limit {
+            return Err(Error::Tool(
+                "active job limit reached; finish or cancel existing jobs".into(),
+            ));
+        }
+        state.active_batch_sessions += 1;
+        Ok(BatchSlotReservation {
+            registry_state: Arc::clone(&self.state),
+            armed: true,
+        })
     }
 
     fn create_session(
@@ -308,7 +431,8 @@ impl JobRegistry {
         let config = state.get_target_config(&target)?;
         policy::check_exec(&target, config)?;
         let target_policy = policy::target_policy(config);
-        let secret_timeout = Duration::from_millis(target_policy.default_timeout_ms);
+        let secret_timeout =
+            Duration::from_millis(clamp_timeout_ms(target_policy.default_timeout_ms));
         let secret_env = secret::resolve_env(
             state,
             &target,
@@ -322,22 +446,16 @@ impl JobRegistry {
             .unwrap_or(target_policy.max_output_bytes)
             .min(target_policy.max_output_bytes)
             .max(1);
-        let default_timeout = Duration::from_millis(target_policy.default_timeout_ms);
-        let timeout = req
-            .timeout_ms
-            .map(Duration::from_millis)
-            .or_else(|| match timeout_policy {
-                SessionTimeoutPolicy::ForegroundDefault => Some(default_timeout),
-                SessionTimeoutPolicy::ExplicitOnly => None,
-                SessionTimeoutPolicy::DefaultBefore(limit) => {
-                    (default_timeout <= limit).then_some(default_timeout)
-                }
-            });
+        let timeout = resolve_session_timeout(
+            req.timeout_ms,
+            target_policy.default_timeout_ms,
+            timeout_policy,
+        );
         let connect_timeout = req
             .timeout_ms
-            .map(Duration::from_millis)
-            .unwrap_or(default_timeout);
-        let command = command_for_target(
+            .map(|ms| Duration::from_millis(clamp_timeout_ms(ms)))
+            .unwrap_or(secret_timeout);
+        let (command, stdin_payload) = command_for_target(
             state,
             &target,
             config,
@@ -346,7 +464,13 @@ impl JobRegistry {
             &secret_env,
             connect_timeout,
         )?;
-        let session = CommandSession::spawn(command, target.clone(), max_output, timeout)?;
+        let session = CommandSession::spawn_with_stdin(
+            command,
+            target.clone(),
+            max_output,
+            timeout,
+            stdin_payload,
+        )?;
         Ok((state.resolved_target_value(target, source), session))
     }
 
@@ -467,9 +591,8 @@ impl JobRegistry {
     }
 
     pub fn ids_for_caller(&self, caller_key: &str) -> Vec<String> {
-        self.sessions
-            .lock()
-            .unwrap()
+        lock_recover(&self.state)
+            .sessions
             .iter()
             .filter(|(_, entry)| entry.caller_key == caller_key)
             .map(|(id, _)| id.clone())
@@ -481,30 +604,53 @@ impl JobRegistry {
         caller_key: &str,
         completion_key: &str,
     ) -> Vec<CompletedJobResult> {
-        let mut sessions = self.sessions.lock().unwrap();
-        let mut ready = sessions
-            .iter()
-            .filter(|(_, entry)| {
-                entry.caller_key == caller_key
-                    && entry.completion_key.as_deref() == Some(completion_key)
-                    && !entry.delivered
-                    && entry.session.status_snapshot().eof
-            })
-            .map(|(id, entry)| (entry.order, id.clone()))
-            .collect::<Vec<_>>();
-        ready.sort_by_key(|(order, _)| *order);
+        let candidates = {
+            let state = lock_recover(&self.state);
+            state
+                .sessions
+                .iter()
+                .filter(|(_, entry)| {
+                    entry.caller_key == caller_key
+                        && entry.completion_key.as_deref() == Some(completion_key)
+                        && !entry.delivered
+                })
+                .map(|(id, entry)| (entry.order, id.clone(), Arc::clone(&entry.session)))
+                .collect::<Vec<_>>()
+        };
 
-        ready
+        let ready = candidates
             .into_iter()
-            .filter_map(|(_, id)| {
-                let entry = sessions.get_mut(&id)?;
-                let status = entry.session.status_snapshot();
-                let snapshot = entry.session.snapshot();
-                entry.delivered = true;
-                Some(CompletedJobResult {
+            .filter(|(_, _, session)| session.status_snapshot().eof)
+            .collect::<Vec<_>>();
+        if ready.is_empty() {
+            return Vec::new();
+        }
+
+        let mut claimed = {
+            let mut state = lock_recover(&self.state);
+            ready
+                .into_iter()
+                .filter_map(|(order, id, session)| {
+                    let entry = state.sessions.get_mut(&id)?;
+                    if entry.delivered {
+                        return None;
+                    }
+                    entry.delivered = true;
+                    Some((order, id, session))
+                })
+                .collect::<Vec<_>>()
+        };
+        claimed.sort_by_key(|(order, _, _)| *order);
+
+        claimed
+            .into_iter()
+            .map(|(_, id, session)| {
+                let status = session.status_snapshot();
+                let snapshot = session.snapshot();
+                CompletedJobResult {
                     job_id: id,
-                    target: entry.session.target.to_string(),
-                    status: entry.session.state().to_string(),
+                    target: session.target.to_string(),
+                    status: session.state().to_string(),
                     exit_code: status.exit_code,
                     elapsed_ms: status.elapsed_ms,
                     timed_out: status.timed_out,
@@ -512,14 +658,15 @@ impl JobRegistry {
                     stderr: String::from_utf8_lossy(&snapshot.stderr).to_string(),
                     stdout_truncated: snapshot.stdout_truncated,
                     stderr_truncated: snapshot.stderr_truncated,
-                })
+                }
             })
             .collect()
     }
 
     fn get_for_caller(&self, id: &str, caller_key: &str) -> Result<Arc<CommandSession>> {
-        let sessions = self.sessions.lock().unwrap();
-        let entry = sessions
+        let state = lock_recover(&self.state);
+        let entry = state
+            .sessions
             .get(id)
             .ok_or_else(|| Error::Tool(format!("job {id} not found")))?;
         if entry.caller_key != caller_key {
@@ -529,8 +676,9 @@ impl JobRegistry {
     }
 
     fn mark_delivered(&self, id: &str, caller_key: &str) -> Result<()> {
-        let mut sessions = self.sessions.lock().unwrap();
-        let entry = sessions
+        let mut state = lock_recover(&self.state);
+        let entry = state
+            .sessions
             .get_mut(id)
             .ok_or_else(|| Error::Tool(format!("job {id} not found")))?;
         if entry.caller_key != caller_key {
@@ -540,29 +688,31 @@ impl JobRegistry {
         Ok(())
     }
 
-    fn evict_finished_locked(sessions: &mut HashMap<String, JobEntry>, limit: usize) {
-        if sessions.len() >= limit {
-            sessions
-                .retain(|_, entry| !entry.session.status_snapshot().finished || !entry.delivered);
+    fn evict_finished_locked(state: &mut JobRegistryState, limit: usize) {
+        if state.sessions.len() + state.active_batch_sessions >= limit {
+            state
+                .sessions
+                .retain(|_, entry| !entry.session.status_snapshot().eof || !entry.delivered);
         }
-        while sessions.len() >= limit {
-            let Some(evict_id) = sessions
+        while state.sessions.len() + state.active_batch_sessions >= limit {
+            let Some(evict_id) = state
+                .sessions
                 .iter()
-                .filter(|(_, entry)| entry.session.status_snapshot().finished)
+                .filter(|(_, entry)| entry.session.status_snapshot().eof)
                 .min_by_key(|(_, entry)| (if entry.delivered { 0_u8 } else { 1_u8 }, entry.order))
                 .map(|(id, _)| id.clone())
             else {
                 break;
             };
-            sessions.remove(&evict_id);
+            state.sessions.remove(&evict_id);
         }
     }
 
     fn ensure_capacity(&self) -> Result<()> {
         let limit = self.runtime.max_retained_jobs.max(1);
-        let mut sessions = self.sessions.lock().unwrap();
-        Self::evict_finished_locked(&mut sessions, limit);
-        if sessions.len() >= limit {
+        let mut state = lock_recover(&self.state);
+        Self::evict_finished_locked(&mut state, limit);
+        if state.sessions.len() + state.active_batch_sessions >= limit {
             return Err(Error::Tool(
                 "active job limit reached; finish or cancel existing jobs".into(),
             ));
@@ -573,12 +723,12 @@ impl JobRegistry {
     fn insert(&self, id: String, entry: JobEntry) -> Result<()> {
         let limit = self.runtime.max_retained_jobs.max(1);
         let rejected = {
-            let mut sessions = self.sessions.lock().unwrap();
-            Self::evict_finished_locked(&mut sessions, limit);
-            if sessions.len() >= limit {
+            let mut state = lock_recover(&self.state);
+            Self::evict_finished_locked(&mut state, limit);
+            if state.sessions.len() + state.active_batch_sessions >= limit {
                 Some(entry.session)
             } else {
-                sessions.insert(id, entry);
+                state.sessions.insert(id, entry);
                 None
             }
         };
@@ -601,11 +751,13 @@ fn command_for_target(
     cwd: Option<&str>,
     env: &BTreeMap<String, String>,
     connect_timeout: Duration,
-) -> Result<Command> {
+) -> Result<(Command, Option<Vec<u8>>)> {
     match (target, config) {
-        (TargetId::Local, TargetConfig::Local(_)) => Ok(local_shell_command(command, cwd, env)),
+        (TargetId::Local, TargetConfig::Local(_)) => {
+            Ok((local_shell_command(command, cwd, env), None))
+        }
         (TargetId::Ssh(name), TargetConfig::Ssh(ssh_config)) => {
-            let (program, args) = ssh::exec_program_and_args(
+            let spec = ssh::exec_command_spec(
                 &state.ssh_sessions,
                 name,
                 ssh_config,
@@ -614,9 +766,9 @@ fn command_for_target(
                 env,
                 connect_timeout,
             )?;
-            let mut process = Command::new(program);
-            process.args(args);
-            Ok(process)
+            let mut process = Command::new(spec.program);
+            process.args(spec.args);
+            Ok((process, spec.stdin_payload))
         }
         _ => Err(Error::Target(format!(
             "target {target} has mismatched config"
@@ -1116,38 +1268,16 @@ mod tests {
             .unwrap_err();
         assert!(start_err.to_string().contains("active job limit reached"));
 
-        // Adaptive exec that needs backgrounding must also be rejected and cleaned up,
-        // while fast commands finishing within threshold still complete foreground.
-        let fast = state
-            .jobs
-            .run_adaptive_with_threshold(
-                &state,
-                ExecStartRequest {
-                    target: Some("local".into()),
-                    command: "printf fast".into(),
-                    cwd: None,
-                    timeout_ms: Some(1000),
-                    max_output_bytes: None,
-                    secret_env: BTreeMap::new(),
-                },
-                "caller-a",
-                None,
-                Duration::from_millis(500),
-            )
-            .unwrap();
-        match fast {
-            AdaptiveExecOutput::Completed(out) => assert_eq!(out.stdout, b"fast"),
-            AdaptiveExecOutput::Backgrounded { .. } => panic!("fast command should complete"),
-        }
-
-        let marker = path.join("should-not-finish");
+        // Adaptive exec must check capacity BEFORE spawning so side-effect commands
+        // cannot run during the foreground threshold window when slots are full.
+        let marker = path.join("should-not-exist");
         let adaptive_err = state
             .jobs
             .run_adaptive_with_threshold(
                 &state,
                 ExecStartRequest {
                     target: Some("local".into()),
-                    command: format!("sleep 0.2; printf done > '{}'", marker.display()),
+                    command: format!("printf done > '{}'; sleep 0.2", marker.display()),
                     cwd: None,
                     timeout_ms: Some(5000),
                     max_output_bytes: None,
@@ -1155,19 +1285,16 @@ mod tests {
                 },
                 "caller-a",
                 None,
-                Duration::from_millis(15),
+                Duration::from_millis(500),
             )
             .unwrap_err();
         assert!(adaptive_err
             .to_string()
             .contains("active job limit reached"));
         assert_eq!(state.jobs.ids_for_caller("caller-a").len(), 2);
-
-        // Wait past the rejected command's sleep to confirm it was cancelled rather than leaked.
-        std::thread::sleep(Duration::from_millis(250));
         assert!(
             !marker.exists(),
-            "rejected backgrounded command should have been cancelled"
+            "rejected adaptive command must not be spawned at all"
         );
 
         // Once an active job is cancelled and finishes, a new job can evict it and succeed.
@@ -1300,5 +1427,150 @@ mod tests {
             }
         }
         assert_eq!(combined, "aaabbbccc");
+    }
+
+    #[test]
+    fn timeout_policy_clamps_bounds_and_keeps_capped_timeout_for_default_before() {
+        assert_eq!(
+            resolve_session_timeout(Some(0), 5_000, SessionTimeoutPolicy::ForegroundDefault),
+            Some(Duration::from_millis(MIN_EXEC_TIMEOUT_MS))
+        );
+        assert_eq!(
+            resolve_session_timeout(
+                Some(u64::MAX),
+                5_000,
+                SessionTimeoutPolicy::ForegroundDefault
+            ),
+            Some(Duration::from_millis(MAX_EXEC_TIMEOUT_MS))
+        );
+        assert_eq!(
+            resolve_session_timeout(
+                None,
+                30_000,
+                SessionTimeoutPolicy::DefaultBefore(Duration::from_millis(10_000))
+            ),
+            Some(Duration::from_millis(MAX_EXEC_TIMEOUT_MS))
+        );
+        assert_eq!(
+            resolve_session_timeout(
+                None,
+                5_000,
+                SessionTimeoutPolicy::DefaultBefore(Duration::from_millis(10_000))
+            ),
+            Some(Duration::from_millis(5_000))
+        );
+    }
+
+    #[test]
+    fn create_batch_session_counts_against_unified_active_job_quota() {
+        let temp = tempdir().unwrap();
+        let path = temp.keep();
+        let mut config = Config::default();
+        config.runtime.max_retained_jobs = 1;
+        if let Some(TargetConfig::Local(local)) = config.targets.get_mut("local") {
+            local.enabled = true;
+            local.policy.allow_exec = true;
+            local.policy.default_timeout_ms = 5_000;
+        }
+        config.server.default_target = Some("local".to_string());
+        config.server.oauth_state_file = None;
+        config.server.runtime_dir = path.join("runtime");
+        config.activity.enabled = false;
+        let state = AppState::new(config).unwrap();
+
+        let lease = state
+            .jobs
+            .create_batch_session(
+                &state,
+                &ExecStartRequest {
+                    target: Some("local".into()),
+                    command: "sleep 2".into(),
+                    cwd: None,
+                    timeout_ms: None,
+                    max_output_bytes: None,
+                    secret_env: BTreeMap::new(),
+                },
+            )
+            .unwrap();
+
+        let second_err = state
+            .jobs
+            .start_for_caller(
+                &state,
+                ExecStartRequest {
+                    target: Some("local".into()),
+                    command: "printf blocked".into(),
+                    cwd: None,
+                    timeout_ms: Some(1000),
+                    max_output_bytes: None,
+                    secret_env: BTreeMap::new(),
+                },
+                "caller-a",
+            )
+            .unwrap_err();
+        assert!(second_err.to_string().contains("active job limit reached"));
+
+        lease.session().cancel();
+        let _ = lease.session().wait_for_eof(Some(Duration::from_secs(2)));
+        drop(lease);
+
+        let recovered = state
+            .jobs
+            .start_for_caller(
+                &state,
+                ExecStartRequest {
+                    target: Some("local".into()),
+                    command: "printf ok".into(),
+                    cwd: None,
+                    timeout_ms: Some(1000),
+                    max_output_bytes: None,
+                    secret_env: BTreeMap::new(),
+                },
+                "caller-a",
+            )
+            .unwrap();
+        let waited = state
+            .jobs
+            .wait_for_caller(
+                JobWaitRequest {
+                    job_id: recovered.job_id,
+                    wait_timeout_ms: Some(2000),
+                    stdout_since_seq: None,
+                    stderr_since_seq: None,
+                    max_bytes: None,
+                },
+                "caller-a",
+            )
+            .unwrap();
+        assert_eq!(waited.output.stdout, "ok");
+    }
+
+    #[test]
+    fn shutdown_and_drop_cancel_active_jobs() {
+        let state = test_state();
+        let started = state
+            .jobs
+            .start_for_caller(
+                &state,
+                ExecStartRequest {
+                    target: Some("local".into()),
+                    command: "sleep 10".into(),
+                    cwd: None,
+                    timeout_ms: Some(30_000),
+                    max_output_bytes: None,
+                    secret_env: BTreeMap::new(),
+                },
+                "caller-a",
+            )
+            .unwrap();
+        let session = state
+            .jobs
+            .get_for_caller(&started.job_id, "caller-a")
+            .unwrap();
+        assert!(!session.status_snapshot().eof);
+
+        state.jobs.shutdown();
+        assert!(session.wait_for_eof(Some(Duration::from_secs(2))));
+        assert_eq!(session.state(), "cancelled");
     }
 }

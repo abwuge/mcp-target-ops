@@ -71,6 +71,24 @@ pub fn check_terminal(target: &TargetId, config: &TargetConfig) -> Result<()> {
     }
 }
 
+pub fn check_path(target: &TargetId, config: &TargetConfig, path: &str) -> Result<()> {
+    check_target_enabled(target, config)?;
+    let policy = target_policy(config);
+    if path.contains('\0') {
+        return Err(Error::Policy("path contains NUL byte".to_string()));
+    }
+    if policy.allowed_roots.is_empty() {
+        return Err(Error::Policy(format!(
+            "no allowed_roots configured for {target}; refusing path access"
+        )));
+    }
+
+    match target {
+        TargetId::Local => check_local_path(path, &policy.allowed_roots),
+        TargetId::Ssh(_) => check_remote_path(path, &policy.allowed_roots),
+    }
+}
+
 pub fn check_file(
     target: &TargetId,
     config: &TargetConfig,
@@ -102,16 +120,7 @@ pub fn check_file(
         )));
     }
 
-    if policy.allowed_roots.is_empty() {
-        return Err(Error::Policy(format!(
-            "no allowed_roots configured for {target}; refusing path access"
-        )));
-    }
-
-    match target {
-        TargetId::Local => check_local_path(path, &policy.allowed_roots),
-        TargetId::Ssh(_) => check_remote_path(path, &policy.allowed_roots),
-    }
+    check_path(target, config, path)
 }
 
 fn check_local_path(path: &str, allowed_roots: &[String]) -> Result<()> {

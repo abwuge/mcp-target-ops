@@ -92,6 +92,8 @@ impl ExecBatchCommand {
 pub struct ExecBatchRequest {
     #[serde(default)]
     pub target: Option<String>,
+    #[serde(default)]
+    pub cwd: Option<String>,
     pub commands: Vec<ExecBatchCommand>,
     #[serde(default)]
     pub mode: ExecBatchMode,
