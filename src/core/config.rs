@@ -644,6 +644,7 @@ fn default_terminal_cols() -> u16 {
 pub const FILE_TRANSFER_HARD_MAX_BYTES: usize = 100 * 1024 * 1024;
 pub const FILE_EXPORT_LINK_MAX_TTL_SECS: u64 = 24 * 60 * 60;
 pub const FILE_BACKUP_HARD_MAX_TTL_SECS: u64 = 30 * 24 * 60 * 60;
+pub const MCP_MAX_RESPONSE_HARD_MAX_BYTES: usize = 64 * 1024 * 1024;
 
 pub fn default_config_path() -> PathBuf {
     if let Ok(path) = std::env::var("MCP_TARGET_OPS_CONFIG") {
@@ -795,5 +796,167 @@ mod tests {
             "#,
         );
         assert!(target.validate().is_err());
+    }
+
+    #[test]
+    fn validates_downstream_mcp_url_format_and_security() {
+        let valid = parse_config(
+            r#"
+            [mcp_servers.memory]
+            url = "https://memory.example.com/mcp"
+            "#,
+        );
+        valid.validate().unwrap();
+
+        for bad_url in [
+            "ftp://memory.example.com/mcp",
+            "file:///etc/passwd",
+            "not-a-url",
+            "https://user:pass@memory.example.com/mcp",
+            "http://user@memory.example.com/mcp",
+        ] {
+            let config = parse_config(&format!("[mcp_servers.memory]\nurl = {:?}\n", bad_url));
+            assert!(
+                config.validate().is_err(),
+                "expected invalid URL to be rejected: {bad_url}"
+            );
+        }
+    }
+
+    #[test]
+    fn validates_downstream_mcp_max_response_bytes_upper_bound() {
+        let mut config = parse_config(
+            r#"
+            [mcp_servers.memory]
+            url = "https://memory.example.com/mcp"
+            "#,
+        );
+        config
+            .mcp_servers
+            .get_mut("memory")
+            .unwrap()
+            .max_response_bytes = MCP_MAX_RESPONSE_HARD_MAX_BYTES;
+        config.validate().unwrap();
+
+        config
+            .mcp_servers
+            .get_mut("memory")
+            .unwrap()
+            .max_response_bytes = MCP_MAX_RESPONSE_HARD_MAX_BYTES + 1;
+        let err = config.validate().unwrap_err().to_string();
+        assert!(err.contains("max_response_bytes must not exceed"));
+    }
+
+    #[test]
+    fn validates_downstream_mcp_default_and_explicit_secret_target() {
+        // Pure static URL does not depend on local target.
+        let mut static_only = parse_config(
+            r#"
+            [mcp_servers.memory]
+            url = "https://memory.example.com/mcp"
+            "#,
+        );
+        static_only.targets.remove("local");
+        static_only.validate().unwrap();
+
+        // url_secret with implicit default secret_target requires local target.
+        let mut url_secret_default = parse_config(
+            r#"
+            [mcp_servers.memory]
+            url_secret = { path = "/run/secrets/mcp_url" }
+            "#,
+        );
+        url_secret_default.validate().unwrap();
+        url_secret_default.targets.remove("local");
+        let err = url_secret_default.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("mcp_servers.memory.secret_target refers to unconfigured target local")
+        );
+
+        // secret_headers with implicit default secret_target also requires local target.
+        let mut header_secret_default = parse_config(
+            r#"
+            [mcp_servers.memory]
+            url = "https://memory.example.com/mcp"
+            [mcp_servers.memory.secret_headers]
+            Authorization = { path = "/run/secrets/token" }
+            "#,
+        );
+        header_secret_default.validate().unwrap();
+        header_secret_default.targets.remove("local");
+        let err = header_secret_default.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("mcp_servers.memory.secret_target refers to unconfigured target local")
+        );
+
+        // Explicit secret_target works without local target if that SSH target is configured.
+        let mut explicit_ssh = parse_config(
+            r#"
+            [targets.vault]
+            kind = "ssh"
+            host = "vault.example.com"
+
+            [mcp_servers.memory]
+            url_secret = { path = "/etc/secrets/url" }
+            secret_target = "ssh:vault"
+            "#,
+        );
+        explicit_ssh.targets.remove("local");
+        explicit_ssh.validate().unwrap();
+    }
+
+    #[test]
+    fn rejects_reserved_downstream_mcp_headers_at_startup() {
+        let valid = parse_config(
+            r#"
+            [mcp_servers.memory]
+            url = "https://memory.example.com/mcp"
+            [mcp_servers.memory.headers]
+            Authorization = "Bearer token"
+            X-Custom-Header = "ok"
+            [mcp_servers.memory.secret_headers]
+            X-Api-Key = { path = "/run/secrets/key" }
+            "#,
+        );
+        valid.validate().unwrap();
+
+        for reserved in [
+            "Host",
+            "Content-Length",
+            "Transfer-Encoding",
+            "Connection",
+            "Content-Type",
+            "Accept",
+            "Mcp-Session-Id",
+            "MCP-Protocol-Version",
+        ] {
+            let static_hdr = parse_config(&format!(
+                r#"
+                [mcp_servers.memory]
+                url = "https://memory.example.com/mcp"
+                [mcp_servers.memory.headers]
+                "{reserved}" = "override"
+                "#
+            ));
+            let err = static_hdr.validate().unwrap_err().to_string();
+            assert!(
+                err.contains("reserved downstream MCP header"),
+                "expected reserved static header {reserved} to fail, got: {err}"
+            );
+
+            let secret_hdr = parse_config(&format!(
+                r#"
+                [mcp_servers.memory]
+                url = "https://memory.example.com/mcp"
+                [mcp_servers.memory.secret_headers]
+                "{reserved}" = {{ path = "/run/secrets/header" }}
+                "#
+            ));
+            let err = secret_hdr.validate().unwrap_err().to_string();
+            assert!(
+                err.contains("reserved downstream MCP header"),
+                "expected reserved secret header {reserved} to fail, got: {err}"
+            );
+        }
     }
 }

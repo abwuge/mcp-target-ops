@@ -2,6 +2,7 @@ use crate::{
     core::{
         activity::{self, Caller, Event},
         audit::CallDetails,
+        config::Config,
         error::{Error, Result},
         state::AppState,
     },
@@ -18,6 +19,107 @@ use std::{
 pub(crate) const MODERN_PROTOCOL: &str = "2026-07-28";
 const LEGACY_PROTOCOL: &str = "2025-06-18";
 const SUPPORTED_PROTOCOLS: [&str; 2] = [MODERN_PROTOCOL, LEGACY_PROTOCOL];
+pub(crate) const MIN_MCP_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_JSON_RPC_BATCH_LEN: usize = 64;
+
+pub(crate) fn max_mcp_message_bytes(config: &Config) -> usize {
+    config
+        .runtime
+        .file_transfer_default_max_bytes
+        .saturating_mul(2)
+        .max(MIN_MCP_MESSAGE_BYTES)
+}
+
+pub(crate) fn is_modern_request_element(value: &Value) -> bool {
+    value.get("method").and_then(Value::as_str) == Some("server/discover")
+        || value
+            .pointer("/params/_meta/io.modelcontextprotocol~1protocolVersion")
+            .is_some()
+        || value
+            .pointer("/params/_meta")
+            .and_then(Value::as_object)
+            .is_some_and(|fields| {
+                fields
+                    .keys()
+                    .any(|name| name.starts_with("io.modelcontextprotocol/"))
+            })
+}
+
+pub(crate) fn contains_modern_request(value: &Value) -> bool {
+    match value {
+        Value::Array(items) => items.iter().any(is_modern_request_element),
+        other => is_modern_request_element(other),
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum StdioLine {
+    Eof,
+    Line(Vec<u8>),
+    TooLong { limit: usize },
+}
+
+fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result<StdioLine> {
+    let mut line = Vec::new();
+    let mut exceeded = false;
+    let mut saw_any = false;
+
+    loop {
+        let buf = match reader.fill_buf() {
+            Ok(buf) => buf,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
+        if buf.is_empty() {
+            if !saw_any {
+                return Ok(StdioLine::Eof);
+            }
+            if exceeded || line.len() > max_bytes {
+                return Ok(StdioLine::TooLong { limit: max_bytes });
+            }
+            return Ok(StdioLine::Line(line));
+        }
+        saw_any = true;
+
+        if let Some(newline_pos) = buf.iter().position(|&b| b == b'\n') {
+            if !exceeded {
+                let chunk = &buf[..newline_pos];
+                let effective = if newline_pos > 0 && chunk[newline_pos - 1] == b'\r' {
+                    &chunk[..newline_pos - 1]
+                } else {
+                    if newline_pos == 0 && line.ends_with(b"\r") {
+                        line.pop();
+                    }
+                    chunk
+                };
+                if line.len().saturating_add(effective.len()) > max_bytes {
+                    exceeded = true;
+                    line.clear();
+                } else {
+                    line.extend_from_slice(effective);
+                }
+            }
+            reader.consume(newline_pos + 1);
+            return if exceeded {
+                Ok(StdioLine::TooLong { limit: max_bytes })
+            } else {
+                Ok(StdioLine::Line(line))
+            };
+        }
+
+        let chunk_len = buf.len();
+        if !exceeded {
+            let trailing_cr = usize::from(buf.last() == Some(&b'\r'));
+            if line.len().saturating_add(chunk_len) > max_bytes.saturating_add(trailing_cr) {
+                exceeded = true;
+                line.clear();
+            } else {
+                line.extend_from_slice(buf);
+            }
+        }
+        reader.consume(chunk_len);
+    }
+}
 
 #[derive(Debug, Deserialize)]
 struct RpcRequest {
@@ -50,18 +152,39 @@ struct RpcError {
 
 pub fn serve_stdio(state: Arc<AppState>) -> Result<()> {
     let stdin = io::stdin();
-    let mut stdout = io::stdout();
+    let stdout = io::stdout();
+    let max_line_bytes = max_mcp_message_bytes(&state.config);
+    serve_stdio_io(state, stdin.lock(), stdout, max_line_bytes)
+}
 
-    for line in stdin.lock().lines() {
-        let line = line?;
-        if line.trim().is_empty() {
-            continue;
-        }
+fn serve_stdio_io<R: BufRead, W: Write>(
+    state: Arc<AppState>,
+    mut reader: R,
+    mut writer: W,
+    max_line_bytes: usize,
+) -> Result<()> {
+    loop {
+        match read_bounded_line(&mut reader, max_line_bytes)? {
+            StdioLine::Eof => break,
+            StdioLine::TooLong { limit } => {
+                let response = serde_json::to_vec(&invalid_request(format!(
+                    "request line exceeds maximum size of {limit} bytes"
+                )))?;
+                writer.write_all(&response)?;
+                writer.write_all(b"\n")?;
+                writer.flush()?;
+            }
+            StdioLine::Line(line) => {
+                if std::str::from_utf8(&line).is_ok_and(|text| text.trim().is_empty()) {
+                    continue;
+                }
 
-        if let Some(response) = handle_json_bytes(Arc::clone(&state), line.as_bytes())? {
-            stdout.write_all(&response)?;
-            stdout.write_all(b"\n")?;
-            stdout.flush()?;
+                if let Some(response) = handle_json_bytes(Arc::clone(&state), &line)? {
+                    writer.write_all(&response)?;
+                    writer.write_all(b"\n")?;
+                    writer.flush()?;
+                }
+            }
         }
     }
 
@@ -130,6 +253,21 @@ fn handle_json_value_for_context(
                 .map(Some)
                 .map_err(Error::Json);
         }
+        if requests.len() > MAX_JSON_RPC_BATCH_LEN {
+            return serde_json::to_value(invalid_request(format!(
+                "invalid request: JSON-RPC batch exceeds maximum length of {MAX_JSON_RPC_BATCH_LEN}"
+            )))
+            .map(Some)
+            .map_err(Error::Json);
+        }
+        if requests.iter().any(is_modern_request_element) {
+            return serde_json::to_value(invalid_request(
+                "invalid request: modern MCP 2026-07-28 does not support JSON-RPC batch requests"
+                    .to_string(),
+            ))
+            .map(Some)
+            .map_err(Error::Json);
+        }
 
         let mut responses = Vec::new();
         for request in requests {
@@ -171,6 +309,19 @@ fn parse_error(message: String) -> RpcResponse {
         result: None,
         error: Some(RpcError {
             code: -32700,
+            message,
+            data: None,
+        }),
+    }
+}
+
+fn invalid_request(message: String) -> RpcResponse {
+    RpcResponse {
+        jsonrpc: "2.0",
+        id: None,
+        result: None,
+        error: Some(RpcError {
+            code: -32600,
             message,
             data: None,
         }),
@@ -2030,5 +2181,139 @@ mod tests {
         assert!(next["result"]["structuredContent"]
             .get("completed_jobs")
             .is_none());
+    }
+
+    #[test]
+    fn legacy_batch_enforces_maximum_length() {
+        let state = test_state();
+        let at_limit: Vec<Value> = (1..=MAX_JSON_RPC_BATCH_LEN)
+            .map(|id| json!({"jsonrpc": "2.0", "id": id, "method": "ping"}))
+            .collect();
+        let ok = handle_json_value_for_caller(Arc::clone(&state), Value::Array(at_limit), "batch")
+            .unwrap()
+            .unwrap();
+        assert_eq!(ok.as_array().unwrap().len(), MAX_JSON_RPC_BATCH_LEN);
+
+        let over_limit: Vec<Value> = (1..=MAX_JSON_RPC_BATCH_LEN + 1)
+            .map(|id| json!({"jsonrpc": "2.0", "id": id, "method": "ping"}))
+            .collect();
+        let err = handle_json_value_for_caller(state, Value::Array(over_limit), "batch")
+            .unwrap()
+            .unwrap();
+        assert_eq!(err["error"]["code"], -32600);
+        assert!(err["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("batch exceeds maximum length"));
+    }
+
+    #[test]
+    fn batch_rejects_mixed_modern_protocol_requests() {
+        let state = test_state();
+        for batch in [
+            json!([
+                {"jsonrpc": "2.0", "id": 1, "method": "ping"},
+                {"jsonrpc": "2.0", "id": 2, "method": "server/discover"}
+            ]),
+            json!([
+                {"jsonrpc": "2.0", "id": 1, "method": "ping"},
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/list",
+                    "params": {
+                        "_meta": {
+                            "io.modelcontextprotocol/protocolVersion": MODERN_PROTOCOL,
+                            "io.modelcontextprotocol/clientCapabilities": {}
+                        }
+                    }
+                }
+            ]),
+            json!([
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/list",
+                    "params": {
+                        "_meta": {
+                            "io.modelcontextprotocol/clientCapabilities": {}
+                        }
+                    }
+                }
+            ]),
+        ] {
+            let response = handle_json_value_for_caller(Arc::clone(&state), batch, "batch")
+                .unwrap()
+                .unwrap();
+            assert_eq!(response["error"]["code"], -32600);
+            assert!(response["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("modern MCP 2026-07-28 does not support JSON-RPC batch"));
+        }
+    }
+
+    #[test]
+    fn read_bounded_line_enforces_limit_handles_crlf_and_recovers() {
+        use std::io::BufReader;
+
+        let input = b"12345\r\n123456\nok\n";
+        let mut reader = BufReader::with_capacity(6, &input[..]);
+        assert_eq!(
+            read_bounded_line(&mut reader, 5).unwrap(),
+            StdioLine::Line(b"12345".to_vec())
+        );
+        assert_eq!(
+            read_bounded_line(&mut reader, 5).unwrap(),
+            StdioLine::TooLong { limit: 5 }
+        );
+        assert_eq!(
+            read_bounded_line(&mut reader, 5).unwrap(),
+            StdioLine::Line(b"ok".to_vec())
+        );
+        assert_eq!(read_bounded_line(&mut reader, 5).unwrap(), StdioLine::Eof);
+
+        let eof_too_long = b"123456";
+        let mut reader = BufReader::with_capacity(4, &eof_too_long[..]);
+        assert_eq!(
+            read_bounded_line(&mut reader, 5).unwrap(),
+            StdioLine::TooLong { limit: 5 }
+        );
+        assert_eq!(read_bounded_line(&mut reader, 5).unwrap(), StdioLine::Eof);
+    }
+
+    #[test]
+    fn serve_stdio_io_reports_oversized_line_and_serves_following_requests() {
+        use std::io::BufReader;
+
+        let state = test_state();
+        let oversized = format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"{}\"}}\n",
+            "a".repeat(120)
+        );
+        let valid = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n";
+        let combined = format!("{oversized}{valid}");
+        let mut output = Vec::new();
+
+        serve_stdio_io(
+            state,
+            BufReader::with_capacity(16, combined.as_bytes()),
+            &mut output,
+            64,
+        )
+        .unwrap();
+
+        let text = String::from_utf8(output).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2);
+        let first: Value = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(first["error"]["code"], -32600);
+        assert!(first["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("exceeds maximum size of 64 bytes"));
+        let second: Value = serde_json::from_str(lines[1]).unwrap();
+        assert_eq!(second["id"], 2);
+        assert_eq!(second["result"], json!({}));
     }
 }

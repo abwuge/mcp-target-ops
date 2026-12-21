@@ -325,16 +325,16 @@ fn validate_mcp_servers(config: &Config) -> Result<()> {
                 "mcp_servers.{name}.config_file must not be empty"
             )));
         }
-        if mcp
-            .url
-            .as_ref()
-            .is_some_and(|url| url.trim().is_empty() || url.trim() != url)
-        {
-            return Err(Error::Config(format!(
-                "mcp_servers.{name}.url must not be empty or padded with whitespace"
-            )));
+        if let Some(url) = &mcp.url {
+            if url.trim().is_empty() || url.trim() != url {
+                return Err(Error::Config(format!(
+                    "mcp_servers.{name}.url must not be empty or padded with whitespace"
+                )));
+            }
+            crate::tooling::mcp_client::validate_url(url, name)?;
         }
 
+        let uses_secrets = mcp.url_secret.is_some() || !mcp.secret_headers.is_empty();
         if let Some(target) = &mcp.secret_target {
             if target.trim().is_empty() || target.trim() != target {
                 return Err(Error::Config(format!(
@@ -351,6 +351,29 @@ fn validate_mcp_servers(config: &Config) -> Result<()> {
                 &target_id,
                 &format!("mcp_servers.{name}.secret_target"),
             )?;
+        } else if uses_secrets {
+            ensure_configured_target(
+                config,
+                &TargetId::Local,
+                &format!("mcp_servers.{name}.secret_target"),
+            )?;
+        }
+
+        let headers_context = format!("mcp_servers.{name}.headers");
+        for (header_name, value) in &mcp.headers {
+            crate::tooling::mcp_client::validate_custom_header(
+                header_name,
+                Some(value),
+                &headers_context,
+            )?;
+        }
+        let secret_headers_context = format!("mcp_servers.{name}.secret_headers");
+        for header_name in mcp.secret_headers.keys() {
+            crate::tooling::mcp_client::validate_custom_header(
+                header_name,
+                None,
+                &secret_headers_context,
+            )?;
         }
 
         validate_nonzero(&format!("mcp_servers.{name}.timeout_ms"), mcp.timeout_ms)?;
@@ -358,6 +381,12 @@ fn validate_mcp_servers(config: &Config) -> Result<()> {
             &format!("mcp_servers.{name}.max_response_bytes"),
             mcp.max_response_bytes,
         )?;
+        if mcp.max_response_bytes > super::MCP_MAX_RESPONSE_HARD_MAX_BYTES {
+            return Err(Error::Config(format!(
+                "mcp_servers.{name}.max_response_bytes must not exceed {}",
+                super::MCP_MAX_RESPONSE_HARD_MAX_BYTES
+            )));
+        }
     }
 
     Ok(())

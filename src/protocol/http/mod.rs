@@ -38,7 +38,6 @@ const TOKEN_PATH: &str = "/oauth/token";
 const REGISTER_PATH: &str = "/oauth/register";
 const DOWNLOAD_PREFIX: &str = "/downloads/";
 const APP_ICON: &[u8] = include_bytes!("../../../assets/mcp-target-ops.ico");
-const MIN_MCP_BODY_BYTES: usize = 64 * 1024 * 1024;
 
 pub(super) type Params = BTreeMap<String, String>;
 
@@ -74,11 +73,12 @@ pub(super) fn read_request_body(
 }
 
 fn max_mcp_body_bytes(config: &Config) -> usize {
-    config
-        .runtime
-        .file_transfer_default_max_bytes
-        .saturating_mul(2)
-        .max(MIN_MCP_BODY_BYTES)
+    mcp::max_mcp_message_bytes(config)
+}
+
+fn is_modern_http_request(parsed: Option<&Value>, protocol_header: Option<&str>) -> bool {
+    parsed.is_some_and(mcp::contains_modern_request)
+        || protocol_header == Some(mcp::MODERN_PROTOCOL)
 }
 
 pub fn serve_http(state: Arc<AppState>, addr: &str) -> Result<()> {
@@ -137,13 +137,10 @@ fn handle_request(state: Arc<AppState>, mut request: Request) -> Result<()> {
                 Err(BodyReadError::Io(err)) => return Err(Error::Io(err)),
             };
             let parsed = serde_json::from_slice::<Value>(&body).ok();
-            let modern = parsed.as_ref().is_some_and(|value| {
-                value.get("method").and_then(Value::as_str) == Some("server/discover")
-                    || value
-                        .pointer("/params/_meta/io.modelcontextprotocol~1protocolVersion")
-                        .is_some()
-            }) || header_value(&request, "MCP-Protocol-Version")
-                == Some(mcp::MODERN_PROTOCOL);
+            let modern = is_modern_http_request(
+                parsed.as_ref(),
+                header_value(&request, "MCP-Protocol-Version"),
+            );
 
             if modern {
                 let header_error = validate_modern_headers(
@@ -539,14 +536,117 @@ mod tests {
 
     #[test]
     fn mcp_body_limit_scales_with_file_transfer_limit_and_keeps_floor() {
-        use super::{max_mcp_body_bytes, MIN_MCP_BODY_BYTES};
-        use crate::core::config::Config;
+        use super::max_mcp_body_bytes;
+        use crate::{core::config::Config, protocol::mcp::MIN_MCP_MESSAGE_BYTES};
 
         let mut config = Config::default();
         // Default 25 MiB * 2 = 50 MiB, clamped up to 64 MiB floor.
-        assert_eq!(max_mcp_body_bytes(&config), MIN_MCP_BODY_BYTES);
+        assert_eq!(max_mcp_body_bytes(&config), MIN_MCP_MESSAGE_BYTES);
 
         config.runtime.file_transfer_default_max_bytes = 50 * 1024 * 1024;
         assert_eq!(max_mcp_body_bytes(&config), 100 * 1024 * 1024);
+    }
+
+    #[test]
+    fn modern_batch_requests_cannot_bypass_modern_header_validation() {
+        use super::{is_modern_http_request, validate_modern_headers};
+        use serde_json::json;
+
+        let discover_batch = json!([
+            {"jsonrpc": "2.0", "id": 1, "method": "ping"},
+            {"jsonrpc": "2.0", "id": 2, "method": "server/discover"}
+        ]);
+        assert!(is_modern_http_request(Some(&discover_batch), None));
+        let err = validate_modern_headers(
+            Some(&discover_batch),
+            Some("2026-07-28"),
+            Some("server/discover"),
+            None,
+        )
+        .unwrap_err();
+        assert!(err.contains("one JSON-RPC request per POST"));
+
+        let meta_batch = json!([
+            {"jsonrpc": "2.0", "id": 1, "method": "ping"},
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/list",
+                "params": {
+                    "_meta": {
+                        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                        "io.modelcontextprotocol/clientCapabilities": {}
+                    }
+                }
+            }
+        ]);
+        assert!(is_modern_http_request(Some(&meta_batch), None));
+        assert!(validate_modern_headers(
+            Some(&meta_batch),
+            Some("2026-07-28"),
+            Some("tools/list"),
+            None,
+        )
+        .is_err());
+
+        let legacy_batch = json!([
+            {"jsonrpc": "2.0", "id": 1, "method": "ping"},
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}
+        ]);
+        assert!(!is_modern_http_request(Some(&legacy_batch), None));
+        assert!(is_modern_http_request(
+            Some(&legacy_batch),
+            Some("2026-07-28")
+        ));
+        assert!(validate_modern_headers(
+            Some(&legacy_batch),
+            Some("2026-07-28"),
+            Some("ping"),
+            None,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn http_post_rejects_modern_batch_with_400_and_minus_32020() {
+        use super::handle_request;
+        use crate::core::{config::Config, state::AppState};
+        use serde_json::{json, Value};
+        use std::{sync::Arc, thread};
+        use tiny_http::Server;
+
+        let temp = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.server.oauth_enabled = false;
+        config.server.http_bearer_token = None;
+        config.server.runtime_dir = temp.path().join("runtime");
+        config.activity.enabled = false;
+        let state = Arc::new(AppState::new(config).unwrap());
+
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let addr = server.server_addr().to_ip().unwrap();
+        let handle = thread::spawn(move || {
+            let req = server.recv().unwrap();
+            handle_request(state, req).unwrap();
+        });
+
+        let client = reqwest::blocking::Client::new();
+        let response = client
+            .post(format!("http://{addr}/mcp"))
+            .json(&json!([
+                {"jsonrpc": "2.0", "id": 1, "method": "ping"},
+                {"jsonrpc": "2.0", "id": 2, "method": "server/discover"}
+            ]))
+            .send()
+            .unwrap();
+        assert_eq!(response.status().as_u16(), 400);
+        let body: Value = response.json().unwrap();
+        assert_eq!(body["error"]["code"], -32020);
+        assert!(body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("one JSON-RPC request per POST"));
+
+        handle.join().unwrap();
     }
 }
