@@ -456,7 +456,20 @@ MCP 请求参数中；但被启动的命令仍可通过输出环境或主动发�
 - `write` 通过 `content` 原子创建或覆盖文件，或通过 `patch` 应用单文件及多文件差异；覆盖已有文件需 `expected_revision` 或 `overwrite=true`。
 - `file_edit` 精确替换文本，`file_delete` 拒绝删除目录；两者均支持 `expected_revision` 检查并拒绝过期编辑。适用操作支持预览。
 - 默认保留已有 Unix 文件权限。多文件 Patch 会验证路径和内容，后续写入失败时回滚此前修改。
-- `file_transfer` 使用 rsync 或 scp 在不同目标间复制文件；SSH 两端直接传输，不经过插件主机中转。
+- `file_transfer` 通过 rsync 或 scp 在两个目标间复制普通文件。两个 SSH 目标直接传输。省略 `files` 时复制单个文件。
+
+批量复制时，指定两端的根目录和 1–64 个互不重复的相对文件路径。工具自动创建缺失的目标目录，保留目录结构。默认超时时间随文件数增加，受传输上限约束。显式指定的 `timeout_ms` 对整批生效。工具按清单顺序逐个复制，优先尝试上次成功的 SSH 传输方向和方式。每个文件单独落盘。失败时返回出错文件和已完成数量，重试时只需提交剩余清单。
+
+```json
+{
+  "source_target": "ssh:compute",
+  "source_path": "/tmp/results",
+  "destination_target": "ssh:desktop",
+  "destination_path": "/tmp/report",
+  "files": ["up/height.pdf", "up/summary.csv", "down/vertices.pdf"],
+  "timeout_ms": 60000
+}
+```
 
 ### 托管回滚快照
 

@@ -138,7 +138,7 @@ pub(crate) fn project(name: &str, source: &Value, opts: &ResultOptions) -> Value
         "file_import" => mutation(source, opts, &["created", "written", "bytes"]),
         "file_transfer" => {
             let mut result = Map::new();
-            copy(&mut result, source, &["transferred"]);
+            copy(&mut result, source, &["transferred", "count"]);
             result
         }
         "file_backup" => {
@@ -336,7 +336,10 @@ pub(super) fn output_schema(name: &str) -> Option<Value> {
             ),
             &["created", "written", "bytes"],
         ),
-        "file_transfer" => object_schema(json!({"transferred":boolean}), &["transferred"]),
+        "file_transfer" => object_schema(
+            json!({"transferred":boolean,"count":integer}),
+            &["transferred"],
+        ),
         "file_backup" => {
             let backup = object_schema(
                 json!({

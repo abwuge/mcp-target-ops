@@ -488,7 +488,20 @@ command can still reveal it by printing or transmitting its environment.
 - `write` creates or atomically replaces a file using `content`, or applies a unified `patch` (single or multi-file). Replacing a file requires `expected_revision` or `overwrite=true`.
 - `file_edit` performs exact text replacements; `file_delete` rejects directories. Both accept `expected_revision` to reject stale edits. Dry runs are supported where applicable.
 - Existing Unix permissions are preserved unless explicitly replaced. A multi-file patch validates paths and text before writing and rolls back earlier writes when a later write fails.
-- `file_transfer` copies a regular file between two targets using rsync or scp, directly between hosts when both sides are SSH targets.
+- `file_transfer` copies regular files between targets using rsync or scp. Two SSH targets transfer directly. Omit `files` for a single file.
+
+To copy selected files, give both base directories and 1–64 distinct relative paths. The tool creates missing destination directories and preserves the tree. It copies in order and tries the last successful SSH route first. The default time budget scales with file count up to the transfer limit. An explicit `timeout_ms` covers the whole batch. Each file is committed separately. On failure, the error names the failed file and reports how many earlier files were copied. Retry with the remaining paths.
+
+```json
+{
+  "source_target": "ssh:compute",
+  "source_path": "/tmp/results",
+  "destination_target": "ssh:desktop",
+  "destination_path": "/tmp/report",
+  "files": ["up/height.pdf", "up/summary.csv", "down/vertices.pdf"],
+  "timeout_ms": 60000
+}
+```
 
 ### Managed rollback snapshots
 

@@ -60,7 +60,7 @@ pub fn list_tools(
         tool("file_delete", "Delete one file, optionally guarded by expected_revision. Returns deletion status only; set include_content=true to retrieve the previous contents. Directories are refused.", file_delete_schema()),
         tool("file_import", "Import a ChatGPT or connector file reference into a target path. Accepts platform-rewritten local paths or HTTPS download URLs and preserves the normal target write policy.", file_import_schema()),
         tool("file_export", "Export a target file as a short-lived HTTPS download link. The host may require approval before returning a link.", file_export_schema()),
-        tool("file_transfer", "Copy one regular file between two different targets without materializing file data in the model. Both source_target and destination_target must be explicit. Uses rsync when available and falls back to scp. SSH-to-SSH transfers are direct between the two targets: Target Ops may initiate commands from either remote side, but the plugin host is never used as a file-data relay.", file_transfer_schema()),
+        tool("file_transfer", "Copy a file or a list of relative files between two explicit targets. Use files to fetch reports, images or source files together without encoding their contents in tool output. SSH peers transfer directly via rsync or scp in either direction.", file_transfer_schema()),
         tool("terminal_open", "Open a persistent PTY terminal on the explicit target or active target.", object_schema(vec![
             optional_string("target", "Target id. Omit to use active target."),
             optional_string("cwd", "Initial working directory."),
@@ -626,11 +626,12 @@ fn file_transfer_schema() -> Value {
         "type": "object",
         "properties": {
             "source_target": { "type": "string", "description": "Explicit source target id: local or ssh:<profile>." },
-            "source_path": { "type": "string", "description": "Existing regular file on source_target." },
+            "source_path": { "type": "string", "description": "Source file, or source directory when files is set." },
             "destination_target": { "type": "string", "description": "Explicit destination target id: local or ssh:<profile>. Must differ from source_target." },
-            "destination_path": { "type": "string", "description": "Destination file path. The transfer is staged beside this path and renamed into place after success." },
+            "destination_path": { "type": "string", "description": "Destination file, or destination directory when files is set." },
+            "files": {"type":"array","items":{"type":"string","minLength":1},"minItems":1,"maxItems":64,"uniqueItems":true,"description":"Relative file paths under both directories. Creates missing parents. Stops on first error and keeps completed files."},
             "overwrite": { "type": "boolean", "description": "Allow replacing an existing destination. Defaults to false." },
-            "timeout_ms": { "type": "integer", "minimum": 1, "description": "Timeout for each transfer attempt and remote file operation." }
+            "timeout_ms": { "type": "integer", "minimum": 1, "description": "Total timeout. Defaults to the larger target timeout per file, capped at the transfer limit." }
         },
         "required": ["source_target", "source_path", "destination_target", "destination_path"],
         "additionalProperties": false

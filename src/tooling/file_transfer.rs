@@ -69,12 +69,24 @@ pub struct FileTransferRequest {
     pub destination_path: String,
     #[serde(default)]
     pub overwrite: bool,
+    pub files: Option<Vec<String>>,
     #[serde(default)]
     pub timeout_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
-pub struct FileTransferResponse {
+#[serde(untagged)]
+pub enum FileTransferResponse {
+    Single(TransferredFile),
+    Batch {
+        transferred: bool,
+        count: usize,
+        files: Vec<TransferredFile>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TransferredFile {
     pub source_target: String,
     pub source_path: String,
     pub destination_target: String,
@@ -98,9 +110,17 @@ struct AttemptFailure {
     diagnostic: String,
 }
 
-fn resolve_timeout(requested_ms: Option<u64>, default_timeout_ms: u64) -> Result<(u64, Duration)> {
-    let timeout_ms = requested_ms.unwrap_or(default_timeout_ms);
+fn resolve_timeout(
+    requested_ms: Option<u64>,
+    default_timeout_ms: u64,
+    file_count: usize,
+) -> Result<(u64, Duration)> {
     let max_timeout_ms = MAX_TRANSFER_TIMEOUT_MS.max(default_timeout_ms);
+    let timeout_ms = requested_ms.unwrap_or_else(|| {
+        default_timeout_ms
+            .saturating_mul(file_count as u64)
+            .min(max_timeout_ms)
+    });
     if timeout_ms == 0 || timeout_ms > max_timeout_ms {
         return Err(Error::Tool(format!(
             "timeout_ms must be between 1 and {max_timeout_ms}"
@@ -116,7 +136,7 @@ fn remaining_until(deadline: Instant, context: &str) -> Result<Duration> {
     }
 }
 
-pub fn transfer(state: &AppState, req: FileTransferRequest) -> Result<FileTransferResponse> {
+pub fn transfer(state: &AppState, mut req: FileTransferRequest) -> Result<FileTransferResponse> {
     let source_target = TargetId::from_str(&req.source_target)?;
     let destination_target = TargetId::from_str(&req.destination_target)?;
     if source_target == destination_target {
@@ -129,6 +149,26 @@ pub fn transfer(state: &AppState, req: FileTransferRequest) -> Result<FileTransf
     let source_config = state.get_target_config(&source_target)?;
     let destination_config = state.get_target_config(&destination_target)?;
 
+    let default_timeout_ms = policy::target_policy(source_config)
+        .default_timeout_ms
+        .max(policy::target_policy(destination_config).default_timeout_ms);
+    let (timeout_ms, timeout) = resolve_timeout(
+        req.timeout_ms,
+        default_timeout_ms,
+        req.files.as_ref().map_or(1, Vec::len),
+    )?;
+    let deadline = Instant::now() + timeout;
+
+    let mut batch = TransferState {
+        deadline,
+        timeout_ms,
+        preferred: 0,
+        parents: req.files.as_ref().map(|_| Default::default()),
+    };
+    let Some(paths) = req.files.take() else {
+        return copy_file(state, req, &mut batch).map(FileTransferResponse::Single);
+    };
+    validate_files(&paths)?;
     policy::check_file(
         &source_target,
         source_config,
@@ -144,12 +184,71 @@ pub fn transfer(state: &AppState, req: FileTransferRequest) -> Result<FileTransf
         TargetSource::Explicit,
     )?;
 
-    let default_timeout_ms = policy::target_policy(source_config)
-        .default_timeout_ms
-        .max(policy::target_policy(destination_config).default_timeout_ms);
-    let (timeout_ms, timeout) = resolve_timeout(req.timeout_ms, default_timeout_ms)?;
-    let deadline = Instant::now() + timeout;
+    for (target, config, root) in [
+        (&source_target, source_config, &req.source_path),
+        (
+            &destination_target,
+            destination_config,
+            &req.destination_path,
+        ),
+    ] {
+        check_batch_paths(state, target, config, root, &paths, deadline)?;
+    }
+    let mut completed = Vec::with_capacity(paths.len());
+    for (index, path) in paths.iter().enumerate() {
+        let item = FileTransferRequest {
+            source_path: join_file(&req.source_path, path),
+            destination_path: join_file(&req.destination_path, path),
+            ..req.clone()
+        };
+        let file = copy_file(state, item, &mut batch).map_err(|err| {
+            Error::Tool(format!(
+                "copied {index}/{} files, stopped at {path}: {err}",
+                paths.len()
+            ))
+        })?;
+        completed.push(file);
+    }
+    Ok(FileTransferResponse::Batch {
+        transferred: true,
+        count: completed.len(),
+        files: completed,
+    })
+}
 
+struct TransferState {
+    deadline: Instant,
+    timeout_ms: u64,
+    preferred: usize,
+    parents: Option<std::collections::HashSet<String>>,
+}
+
+fn copy_file(
+    state: &AppState,
+    req: FileTransferRequest,
+    batch: &mut TransferState,
+) -> Result<TransferredFile> {
+    let source_target = TargetId::from_str(&req.source_target)?;
+    let destination_target = TargetId::from_str(&req.destination_target)?;
+    let source_config = state.get_target_config(&source_target)?;
+    let destination_config = state.get_target_config(&destination_target)?;
+    policy::check_file(
+        &source_target,
+        source_config,
+        &req.source_path,
+        FileAccess::Read,
+        TargetSource::Explicit,
+    )?;
+    policy::check_file(
+        &destination_target,
+        destination_config,
+        &req.destination_path,
+        FileAccess::Write,
+        TargetSource::Explicit,
+    )?;
+
+    let deadline = batch.deadline;
+    let timeout_ms = batch.timeout_ms;
     ensure_regular_source(
         state,
         &source_target,
@@ -169,6 +268,22 @@ pub fn transfer(state: &AppState, req: FileTransferRequest) -> Result<FileTransf
         return Err(Error::Tool(
             "destination already exists; set overwrite=true to replace it".to_string(),
         ));
+    }
+
+    if let Some(parents) = &mut batch.parents {
+        let parent = Path::new(&req.destination_path)
+            .parent()
+            .and_then(Path::to_str)
+            .ok_or_else(|| Error::Tool("invalid destination parent".into()))?;
+        if parents.insert(parent.to_owned()) {
+            prepare_parent(
+                state,
+                &destination_target,
+                destination_config,
+                parent,
+                remaining_until(deadline, "create destination directory")?,
+            )?;
+        }
     }
 
     let destination_staging = sibling_staging_path(&req.destination_path)?;
@@ -228,6 +343,7 @@ pub fn transfer(state: &AppState, req: FileTransferRequest) -> Result<FileTransf
             dst,
             &destination_staging,
             deadline,
+            &mut batch.preferred,
         ),
         _ => Err(Error::Target(
             "source or destination target has mismatched configuration".to_string(),
@@ -273,7 +389,7 @@ pub fn transfer(state: &AppState, req: FileTransferRequest) -> Result<FileTransf
         return Err(err);
     }
 
-    Ok(FileTransferResponse {
+    Ok(TransferredFile {
         source_target: req.source_target,
         source_path: req.source_path,
         destination_target: req.destination_target,
@@ -283,6 +399,141 @@ pub fn transfer(state: &AppState, req: FileTransferRequest) -> Result<FileTransf
         direct,
         transferred: true,
     })
+}
+
+fn validate_files(files: &[String]) -> Result<()> {
+    if !(1..=64).contains(&files.len()) {
+        return Err(Error::Tool(
+            "files must contain 1 to 64 relative paths".into(),
+        ));
+    }
+    let mut seen = std::collections::HashSet::new();
+    for path in files {
+        if path.contains(['\\', '\0', '\n', '\r', ':'])
+            || path.split('/').any(|part| matches!(part, "" | "." | ".."))
+            || !seen.insert(path.as_str())
+        {
+            return Err(Error::Tool(format!(
+                "invalid or duplicate relative file path: {path:?}"
+            )));
+        }
+    }
+    for path in files {
+        if path
+            .match_indices('/')
+            .any(|(i, _)| seen.contains(&path[..i]))
+        {
+            return Err(Error::Tool(format!("file and directory conflict: {path}")));
+        }
+    }
+    Ok(())
+}
+
+fn join_file(root: &str, path: &str) -> String {
+    format!("{}/{path}", root.trim_end_matches('/'))
+}
+
+fn check_batch_paths(
+    state: &AppState,
+    target: &TargetId,
+    config: &TargetConfig,
+    root: &str,
+    files: &[String],
+    deadline: Instant,
+) -> Result<()> {
+    // A relative path must not follow an existing link out of the selected directory.
+    match (target, config) {
+        (TargetId::Local, TargetConfig::Local(_)) => {
+            for file in files {
+                let mut current = Path::new(root).to_owned();
+                for part in file.split('/') {
+                    current.push(part);
+                    if current.is_symlink() {
+                        return Err(Error::Policy(format!("symlink in transfer path: {file}")));
+                    }
+                }
+            }
+        }
+        (TargetId::Ssh(name), TargetConfig::Ssh(remote)) => {
+            let args: Vec<_> = std::iter::once(root)
+                .chain(files.iter().map(String::as_str))
+                .collect();
+            let output = ssh::run_script(
+                &state.ssh_sessions,
+                name,
+                remote,
+                r#"
+root=$1
+shift
+for file do
+    part=$file
+    while :; do
+        if [ -L "$root/$part" ]; then
+            printf 'symlink in transfer path: %s\n' "$part" >&2
+            exit 1
+        fi
+        case "$part" in */*) part=${part%/*} ;; *) break ;; esac
+    done
+done
+"#,
+                &args,
+                remaining_until(deadline, "transfer path check")?,
+            )?;
+            if output.timed_out || output.exit_code != Some(0) {
+                return Err(Error::Tool(format!(
+                    "cannot validate paths on {target}: {}",
+                    raw_diagnostic(&output)
+                )));
+            }
+        }
+        _ => {
+            return Err(Error::Target(
+                "transfer target configuration mismatch".into(),
+            ))
+        }
+    }
+    Ok(())
+}
+
+fn prepare_parent(
+    state: &AppState,
+    target: &TargetId,
+    config: &TargetConfig,
+    parent: &str,
+    timeout: Duration,
+) -> Result<()> {
+    policy::check_file(
+        target,
+        config,
+        parent,
+        FileAccess::Write,
+        TargetSource::Explicit,
+    )?;
+    match (target, config) {
+        (TargetId::Local, TargetConfig::Local(_)) => {
+            std_fs::create_dir_all(parent).map_err(Error::Io)
+        }
+        (TargetId::Ssh(name), TargetConfig::Ssh(remote)) => {
+            let output = ssh::run_script(
+                &state.ssh_sessions,
+                name,
+                remote,
+                r#"mkdir -p -- "$1""#,
+                &[parent],
+                timeout,
+            )?;
+            if output.timed_out || output.exit_code != Some(0) {
+                return Err(Error::Tool(format!(
+                    "cannot create {parent}: {}",
+                    raw_diagnostic(&output)
+                )));
+            }
+            Ok(())
+        }
+        _ => Err(Error::Target(
+            "destination target configuration mismatch".into(),
+        )),
+    }
 }
 
 fn build_local_rsync_args(
@@ -417,17 +668,22 @@ fn transfer_ssh_to_ssh_direct(
     destination: &SshTargetConfig,
     destination_staging: &str,
     deadline: Instant,
+    preferred: &mut usize,
 ) -> Result<(String, String, bool)> {
     let mut failures = Vec::new();
 
     // Try scp when configured hosts lack
     // usable rsync. Push/pull selection separately handles route availability.
-    for (method, direction) in [
+    let routes = [
         ("rsync", "push"),
         ("rsync", "pull"),
         ("scp", "push"),
         ("scp", "pull"),
-    ] {
+    ];
+    // Reuse the last successful route within this batch.
+    let first = *preferred;
+    for index in std::iter::once(first).chain((0..routes.len()).filter(|&i| i != first)) {
+        let (method, direction) = routes[index];
         let remaining = match deadline.checked_duration_since(Instant::now()) {
             Some(remaining) if !remaining.is_zero() => remaining,
             _ => {
@@ -501,6 +757,7 @@ fn transfer_ssh_to_ssh_direct(
 
         match attempt {
             Ok(()) => {
+                *preferred = index;
                 return Ok((method.to_string(), direction.to_string(), true));
             }
             Err(diagnostic) => failures.push(AttemptFailure {
@@ -609,7 +866,8 @@ fn remote_scp(
 }
 
 fn remote_peer_ssh_args(peer: &SshTargetConfig, timeout: Duration, for_scp: bool) -> Vec<String> {
-    let connect_timeout = timeout.as_secs().clamp(1, 600);
+    // Reserve time for the reverse route and scp without shortening the data transfer.
+    let connect_timeout = (timeout.as_secs() / 4).clamp(1, 5);
     let mut args = vec![
         "-o".to_string(),
         "BatchMode=yes".to_string(),
@@ -870,6 +1128,7 @@ fn rsync_is_unsupported(output: &ProcessOutput) -> bool {
         || text.contains("failed to exec rsync")
         || text.contains("unknown option")
         || text.contains("unrecognized option")
+        || text.contains("rsync: invalid option")
 }
 
 fn diagnostic_text(output: &ProcessOutput) -> String {
@@ -906,6 +1165,29 @@ fn raw_diagnostic(output: &crate::tooling::exec::RawExecOutput) -> String {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn batch_paths_are_distinct_relative_files() {
+        for invalid in [
+            "",
+            "/absolute",
+            "../file",
+            "dir/../file",
+            "dir/./file",
+            "a//b",
+            "a/",
+            "c:\\file",
+            "a\0b",
+        ] {
+            assert!(validate_files(&[invalid.into()]).is_err());
+        }
+        assert!(validate_files(&[]).is_err());
+        assert!(validate_files(&["a".into(), "a".into()]).is_err());
+        assert!(validate_files(&["dir/a".into(), "dir".into()]).is_err());
+        let paths: Vec<_> = (0..65).map(|n| format!("subdir/{n}")).collect();
+        assert!(validate_files(&paths[..64]).is_ok());
+        assert!(validate_files(&paths).is_err());
+    }
 
     fn sample_ssh_config() -> SshTargetConfig {
         SshTargetConfig {
@@ -976,7 +1258,11 @@ mod tests {
 
         let ssh_cmd = remote_shell_command(&peer, Duration::from_secs(30));
         assert!(ssh_cmd.contains("BatchMode=yes"));
-        assert!(ssh_cmd.contains("ConnectTimeout=30"));
+        assert!(ssh_cmd.contains("ConnectTimeout=5"));
+        assert!(remote_shell_command(&peer, Duration::from_secs(12)).contains("ConnectTimeout=3"));
+        assert!(
+            remote_shell_command(&peer, Duration::from_millis(500)).contains("ConnectTimeout=1")
+        );
         assert!(ssh_cmd.contains("-p 2222"));
         assert!(ssh_cmd.contains("-i /home/alice/.ssh/id_ed25519"));
         assert!(ssh_cmd.contains("StrictHostKeyChecking=yes"));
@@ -1006,10 +1292,15 @@ mod tests {
 
     #[test]
     fn validates_transfer_timeout_bounds() {
-        assert!(resolve_timeout(Some(0), 30_000).is_err());
-        assert!(resolve_timeout(Some(u64::MAX), 30_000).is_err());
-        assert_eq!(resolve_timeout(Some(5_000), 30_000).unwrap().0, 5_000);
-        assert_eq!(resolve_timeout(None, 30_000).unwrap().0, 30_000);
+        assert!(resolve_timeout(Some(0), 30_000, 1).is_err());
+        assert!(resolve_timeout(Some(u64::MAX), 30_000, 1).is_err());
+        assert_eq!(resolve_timeout(Some(5_000), 30_000, 4).unwrap().0, 5_000);
+        assert_eq!(resolve_timeout(None, 30_000, 1).unwrap().0, 30_000);
+        assert_eq!(resolve_timeout(None, 30_000, 4).unwrap().0, 120_000);
+        assert_eq!(
+            resolve_timeout(None, 120_000, 64).unwrap().0,
+            MAX_TRANSFER_TIMEOUT_MS
+        );
     }
 
     #[cfg(unix)]
